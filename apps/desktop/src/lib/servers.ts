@@ -111,6 +111,8 @@ export type TunnelState =
       serverName: string;
       sinceMs: number;
       mode: Mode;
+      /** The route it runs with; changing «مسیر ترافیک» applies at once. */
+      route: Route;
       /** The local proxy ports; 0 in TUN mode. */
       httpPort: number;
       socksPort: number;

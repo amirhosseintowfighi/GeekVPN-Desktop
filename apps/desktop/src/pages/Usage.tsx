@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
-import { Hair, Segmented } from "../design-system/controls";
+import { Button, Hair, Segmented, Switch } from "../design-system/controls";
 import { CardTitle, PageHeader } from "../design-system/layout";
+import { capProgress, dataCap, parseGib, type CapPeriod, type CapView, type DataCap } from "../lib/cap";
+import { field } from "./Payment";
 import { sizeFa, usage, usageSummary, type DayUsage } from "../lib/account";
 import { errorText } from "../lib/auth";
 import { faDigits } from "../lib/fa";
@@ -74,6 +76,91 @@ function Chart({ days }: { days: DayUsage[] }) {
   );
 }
 
+const PERIODS = [
+  { value: "daily", label: "روزانه" },
+  { value: "monthly", label: "ماهانه" },
+] as const satisfies readonly { value: CapPeriod; label: string }[];
+
+const BAR: Record<"ok" | "warn" | "bad", string> = { ok: "bg-[#3D6BFF]", warn: "bg-warn", bad: "bg-bad" };
+
+/** «سقف مصرف»: a daily or monthly limit on this computer's VPN traffic. */
+function CapCard() {
+  const [v, setV] = useState<CapView | null>(null);
+  const [gib, setGib] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const run = (p: Promise<CapView>) =>
+    p.then(
+      (x) => {
+        setV(x);
+        setError(null);
+      },
+      (e) => setError(errorText(e)),
+    );
+  useEffect(() => {
+    void run(dataCap.view());
+    // The used figure moves while connected.
+    const t = setInterval(() => void dataCap.view().then(setV, () => {}), 10_000);
+    return () => clearInterval(t);
+  }, []);
+  useEffect(() => {
+    if (v) setGib(String(Number((v.cap.limitMib / 1024).toFixed(2))));
+  }, [v?.cap.limitMib]);
+
+  if (!v) return error ? <span className="text-[12px] text-bad">{error}</span> : null;
+  const save = (patch: Partial<DataCap>) => void run(dataCap.set({ ...v.cap, ...patch }));
+  const mib = parseGib(gib);
+  const { ratio, tone } = capProgress(v);
+  const used = sizeFa(v.usedBytes);
+  const limit = sizeFa(v.limitBytes);
+  const periodFa = v.cap.period === "daily" ? "امروز" : "این ماه";
+
+  return (
+    <section aria-label="سقف مصرف" className="glass-milk flex flex-col gap-3 rounded-[22px] p-4">
+      <div className="flex items-center gap-3">
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-sm font-bold">سقف مصرف</span>
+          <span className="text-[11px] leading-[1.7] text-ink-2">
+            {v.cap.on
+              ? `${periodFa}: ${used.value} ${used.unit} از ${limit.value} ${limit.unit}${v.cap.stop ? " · با پر شدن، VPN قطع می‌شود" : " · با پر شدن فقط خبر می‌دهد"}`
+              : "حدی برای حجم VPN همین کامپیوتر بگذار؛ در ۸۰٪ و در سقف خبر می‌دهد"}
+          </span>
+        </span>
+        <Switch label="سقف مصرف" checked={v.cap.on} onChange={(on) => save({ on })} />
+      </div>
+      {v.cap.on && (
+        <>
+          <div className="h-2 overflow-hidden rounded-full bg-white/10" role="progressbar" aria-label="مصرف از سقف" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(ratio * 100)}>
+            <div className={`h-full rounded-full ${BAR[tone]}`} style={{ width: `${Math.max(ratio * 100, ratio > 0 ? 2 : 0)}%` }} />
+          </div>
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="w-[180px]">
+              <Segmented label="دوره‌ی سقف" options={PERIODS} value={v.cap.period} onChange={(period) => save({ period })} height={40} />
+            </div>
+            <label className="flex w-[150px] flex-col gap-1.5 text-xs text-ink-2">
+              سقف (گیگابایت)
+              <input dir="ltr" inputMode="decimal" value={gib} onChange={(e) => setGib(e.target.value)} placeholder="2" className={`${field} font-num`} />
+            </label>
+            <Button kind="soft" height={46} disabled={mib === null || mib === v.cap.limitMib} onClick={() => mib !== null && save({ limitMib: mib })}>
+              ذخیره
+            </Button>
+            <span className="flex items-center gap-2 pb-2.5 text-[12px] text-ink-2">
+              <Switch label="قطع VPN با پر شدن سقف" checked={v.cap.stop} onChange={(stop) => save({ stop })} />
+              قطع VPN با پر شدن سقف
+            </span>
+          </div>
+          {mib === null && <span className="text-[11px] text-bad">یک عدد بزرگ‌تر از صفر بنویس، مثل ۱.۵</span>}
+        </>
+      )}
+      {error && (
+        <span role="alert" className="text-[12px] text-bad">
+          {error}
+        </span>
+      )}
+    </section>
+  );
+}
+
 /** Desktop-Usage: this computer's own VPN traffic, or a service's (all its devices). */
 export function Usage() {
   const { view } = useTunnel();
@@ -140,6 +227,7 @@ export function Usage() {
           </>
         )}
       </div>
+      {source === "here" && <CapCard />}
       <div className="flex min-h-0 flex-1 flex-col gap-3">
         <CardTitle
           title="مصرف روزانه"

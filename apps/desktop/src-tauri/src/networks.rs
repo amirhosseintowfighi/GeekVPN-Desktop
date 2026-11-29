@@ -134,7 +134,7 @@ pub fn watch(app: AppHandle) {
                     let _ = crate::servers::connect(&app).await;
                 }
                 Step::Disconnect => {
-                    state.tunnel.disconnect(&app).await;
+                    state.tunnel.disconnect_for(&app, crate::history::End::Network).await;
                     notify(&app, "شبکه‌ی امن", &format!("روی «{name}» هستی؛ VPN خودکار قطع شد."));
                 }
                 _ => {}

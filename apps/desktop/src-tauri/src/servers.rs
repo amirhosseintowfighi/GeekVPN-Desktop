@@ -383,7 +383,27 @@ pub async fn servers_set(app: AppHandle, state: State<'_, ServersState>, setting
         }
         crate::desktop::apply(&app, &store.data);
     }
-    changed(&app, &state).await
+    let v = changed(&app, &state).await?;
+    // «مسیر ترافیک» applies to the running connection at once.
+    if let Some(r) = route {
+        state.tunnel.reroute(&app, r).await.map_err(|e| format!("مسیر ذخیره شد ولی روی اتصال فعلی اعمال نشد. {e}"))?;
+    }
+    Ok(v)
+}
+
+/// «مسیر ترافیک» from the tray menu: saved, and the running connection
+/// takes it in place.
+pub async fn set_route(app: &AppHandle, route: Route) {
+    let state = app.state::<ServersState>();
+    {
+        let mut store = state.store.lock().await;
+        store.data.route = route;
+        crate::desktop::apply(app, &store.data);
+    }
+    let _ = changed(app, &state).await;
+    if let Err(e) = state.tunnel.reroute(app, route).await {
+        crate::desktop::notify(app, "مسیر عوض نشد", &format!("مسیر ذخیره شد ولی روی اتصال فعلی اعمال نشد. {e}"));
+    }
 }
 
 /// The real-delay test over every server, eight at a time. Each result is
@@ -523,6 +543,16 @@ pub async fn subscription_body(api: &geek_api::ApiClient, url: &str) -> Result<S
 /// The same from the tray, the shortcut and auto-connect.
 pub async fn connect(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<ServersState>();
+    // «سقف مصرف» full and set to stop: no new connection this period.
+    if !matches!(*state.tunnel.state.lock().await, TunnelState::On { .. }) {
+        let refused = {
+            let store = state.store.lock().await;
+            crate::cap::blocked(&store.data, crate::cap::used(&state, store.data.data_cap.period))
+        };
+        if let Some(m) = refused {
+            return Err(state.tunnel.fail(app, m, false).await);
+        }
+    }
     let network = tauri::async_runtime::spawn_blocking(crate::scan::current_network).await.map_err(|e| e.to_string())?.key;
     let (auto, needs_test, scan_first) = {
         let store = state.store.lock().await;

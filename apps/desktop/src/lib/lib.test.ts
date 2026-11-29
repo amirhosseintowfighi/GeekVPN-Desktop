@@ -196,3 +196,29 @@ describe("customVolume", () => {
     expect(termGib(35, 90)).toBe(105);
   });
 });
+
+import { capProgress, parseGib } from "./cap";
+import { duration, historySummary, type HistoryEntry } from "./history";
+
+describe("data cap", () => {
+  it("reads a limit typed in GB, Persian digits included", () => {
+    expect(parseGib("2")).toBe(2048);
+    expect(parseGib("۱.۵")).toBe(1536);
+    expect(parseGib("0")).toBeNull();
+    expect(parseGib("abc")).toBeNull();
+  });
+  it("warns from 80% and is full at the limit", () => {
+    expect(capProgress({ usedBytes: 10, limitBytes: 100 }).tone).toBe("ok");
+    expect(capProgress({ usedBytes: 80, limitBytes: 100 }).tone).toBe("warn");
+    expect(capProgress({ usedBytes: 150, limitBytes: 100 })).toEqual({ ratio: 1, tone: "bad" });
+  });
+});
+
+describe("connection history", () => {
+  it("formats a session's length and sums the list", () => {
+    expect(duration(42_000)).toBe("0:42");
+    expect(duration(7_509_000)).toBe("2:05:09");
+    const e = (startedMs: number, endedMs: number): HistoryEntry => ({ serverName: "s", startedMs, endedMs, up: 1, down: 2, mode: "proxy", route: "smart", end: "manual", message: null });
+    expect(historySummary([e(0, 1000), e(5000, 8000)])).toEqual({ count: 2, ms: 4000, bytes: 6 });
+  });
+});
