@@ -116,7 +116,7 @@ trait NetworkMonitor { fn current(&self) -> NetworkId; fn subscribe(&self) -> Re
 ```
 
 ### بازیابی بعد از کرش
-helper یک فایل state (`/var/lib/geekvpn/state.json`، `%ProgramData%\GeekVPN\state.json`) نگه می‌دارد: پروکسی قبلی، وضعیت Kill Switch، PID‌ها. در شروع، اگر state کثیف باشد: پروکسی قبلی برمی‌گردد، و Kill Switch **فقط اگر کاربر حالت «سخت‌گیر» را زده باشد** فعال می‌ماند؛ وگرنه آزاد می‌شود تا اینترنت کاربر بعد از کرش قفل نماند.
+helper یک فایل state (`/var/lib/geekvpn-helper/state.json`، در ویندوز `%ProgramFiles%\GeekVPN Helper\data\state.json`؛ نه `%ProgramData%` که هر کاربری می‌تواند در پوشه‌های تازه‌اش فایل بسازد) نگه می‌دارد: پروکسی قبلی، وضعیت Kill Switch، PID‌ها. در شروع، اگر state کثیف باشد: پروکسی قبلی برمی‌گردد، و Kill Switch **فقط اگر کاربر حالت «سخت‌گیر» را زده باشد** فعال می‌ماند؛ وگرنه آزاد می‌شود تا اینترنت کاربر بعد از کرش قفل نماند.
 
 ---
 

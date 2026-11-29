@@ -14,13 +14,19 @@ use std::sync::Arc;
 
 use geek_ipc::{Envelope, ErrorCode, Event, Hello, HelperError, Incoming, KillSwitch, Outcome, Request, Status, PROTOCOL};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex};
 
 use crate::engine::{self, Running};
 use crate::firewall::Firewall;
 use crate::paths::{self, TUN_NAME};
 use crate::state::{State, StateFile};
+
+/// The longest request line taken from a client. A real `tunStart`, with
+/// Smart's Iran lists, is about 50 KB; anything past this is not the app,
+/// and reading it whole would let any local user grow the SYSTEM / root
+/// service's memory without bound.
+const MAX_LINE: usize = 8 * 1024 * 1024;
 
 struct Shared {
     tun: Option<(u64, Running)>,
@@ -231,8 +237,8 @@ async fn connection(id: u64, stream: Box<dyn geek_ipc::Stream>, shared: Arc<Mute
         }
     });
 
-    let mut lines = BufReader::new(read).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut read = BufReader::new(read);
+    while let Ok(Some(line)) = read_line_bounded(&mut read, MAX_LINE).await {
         let reply = match serde_json::from_str::<Envelope>(&line) {
             Ok(env) => {
                 let outcome = match shared.lock().await.handle(id, env.request, &exits).await {
@@ -254,6 +260,45 @@ async fn connection(id: u64, stream: Box<dyn geek_ipc::Stream>, shared: Arc<Mute
     let _ = writer.await;
 }
 
+/// One `\n`-terminated line, without its ending, refusing (with an error,
+/// which closes the connection) a line longer than `max` bytes before it is
+/// held in memory. `Ok(None)` at the end of the stream; a last line without
+/// `\n` is still returned, as `lines()` does.
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = r.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (take, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (available.len(), false),
+        };
+        if buf.len() + take > max + 1 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request line too long"));
+        }
+        buf.extend_from_slice(&available[..take]);
+        r.consume(take);
+        if done {
+            break;
+        }
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    if buf.len() > max {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request line too long"));
+    }
+    String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// A path that names GeekVPN's bundled core (`geekcore`, `geekcore.exe`, or
 /// the sidecar's `geekcore-<target>` name) and exists as a file.
 fn is_core_binary(path: &str) -> bool {
@@ -264,6 +309,50 @@ fn is_core_binary(path: &str) -> bool {
     let stem = name.strip_suffix(".exe").unwrap_or(name);
     let named = stem == "geekcore" || stem.strip_prefix("geekcore-").is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
     named && p.is_absolute() && p.is_file()
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::read_line_bounded;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn lines_are_read_one_by_one() {
+        let mut r = BufReader::with_capacity(4, &b"{\"id\":1}\r\nsecond\nlast"[..]);
+        assert_eq!(read_line_bounded(&mut r, 64).await.unwrap().as_deref(), Some("{\"id\":1}"));
+        assert_eq!(read_line_bounded(&mut r, 64).await.unwrap().as_deref(), Some("second"));
+        assert_eq!(read_line_bounded(&mut r, 64).await.unwrap().as_deref(), Some("last"));
+        assert_eq!(read_line_bounded(&mut r, 64).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_line_of_exactly_the_limit_passes() {
+        let data = format!("{}\n", "a".repeat(16));
+        let mut r = BufReader::with_capacity(3, data.as_bytes());
+        assert_eq!(read_line_bounded(&mut r, 16).await.unwrap().map(|l| l.len()), Some(16));
+    }
+
+    /// A client that never sends a newline is cut off after `max` bytes,
+    /// not buffered until the service runs out of memory.
+    #[tokio::test]
+    async fn an_endless_line_is_refused_without_reading_it_all() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            let chunk = [b'x'; 1024];
+            let mut sent = 0usize;
+            // Far more than the limit; stops when the reader hangs up.
+            while sent < 64 * 1024 * 1024 && client.write_all(&chunk).await.is_ok() {
+                sent += chunk.len();
+            }
+            sent
+        });
+        let mut r = BufReader::new(server);
+        let err = read_line_bounded(&mut r, 64 * 1024).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        drop(r);
+        let sent = writer.await.unwrap();
+        assert!(sent < 1024 * 1024, "the reader kept consuming: {sent} bytes");
+    }
 }
 
 #[cfg(test)]

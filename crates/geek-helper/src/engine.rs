@@ -455,32 +455,24 @@ mod win {
         rc == 0
     }
 
-    fn default_v4_route() -> Option<(String, String)> {
+    /// The physical card and gateway for `prefix` (`0.0.0.0/0` or `::/0`):
+    /// see [`super::default_route_script`].
+    fn default_route(prefix: &str) -> Option<(String, String)> {
         use std::os::windows::process::CommandExt;
-        let script = "$r=Get-NetRoute -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue | Select-Object -First 1; if($r){\"{0}|{1}\" -f $r.InterfaceAlias, $r.NextHop}";
         let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &super::default_route_script(prefix)])
             .creation_flags(0x0800_0000)
-            .output().ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let (iface, gw) = s.split_once('|')?;
-        let iface = iface.trim();
-        let gw = gw.trim();
-        if iface.is_empty() { None } else { Some((iface.to_string(), gw.to_string())) }
+            .output()
+            .ok()?;
+        super::parse_default_route(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn default_v4_route() -> Option<(String, String)> {
+        default_route("0.0.0.0/0")
     }
 
     fn default_v6_route() -> Option<(String, String)> {
-        use std::os::windows::process::CommandExt;
-        let script = "$r=Get-NetRoute -DestinationPrefix ::/0 -ErrorAction SilentlyContinue | Select-Object -First 1; if($r){\"{0}|{1}\" -f $r.InterfaceAlias, $r.NextHop}";
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .creation_flags(0x0800_0000)
-            .output().ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let (iface, gw) = s.split_once('|')?;
-        let iface = iface.trim();
-        let gw = gw.trim();
-        if iface.is_empty() { None } else { Some((iface.to_string(), gw.to_string())) }
+        default_route("::/0")
     }
 
     pub(super) fn add_bypass(ip: &str) -> Result<(), String> {
@@ -612,6 +604,56 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{kill_stale, start, version};
+
+/// PowerShell that prints `alias|nexthop` of the default route Windows
+/// actually uses for `prefix`: the lowest route + interface metric, and
+/// never our own adapter. `Get-NetRoute` lists routes in no useful order,
+/// so taking the first one sent the server's bypass route out of whichever
+/// card came first (a second Wi-Fi, Ethernet, a Hyper-V switch) instead of
+/// the one with the internet. The same choice the app makes for the
+/// direct outbound (`physical_interface` in the app's `tunnel.rs`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn default_route_script(prefix: &str) -> String {
+    format!(
+        "$r=Get-NetRoute -DestinationPrefix '{prefix}' -ErrorAction SilentlyContinue \
+         | Where-Object {{ $_.InterfaceAlias -notlike '{tun}*' -and $_.InterfaceAlias -notlike 'wintun*' }} \
+         | Sort-Object {{ $_.RouteMetric + $_.InterfaceMetric }} | Select-Object -First 1; \
+         if($r){{\"{{0}}|{{1}}\" -f $r.InterfaceAlias, $r.NextHop}}",
+        tun = TUN_NAME,
+    )
+}
+
+/// `alias|nexthop` as the script prints it; `None` when no route was found.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_default_route(out: &str) -> Option<(String, String)> {
+    let (iface, gw) = out.trim().split_once('|')?;
+    let iface = iface.trim();
+    (!iface.is_empty()).then(|| (iface.to_string(), gw.trim().to_string()))
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::{default_route_script, parse_default_route};
+
+    #[test]
+    fn the_default_route_is_the_cheapest_and_never_ours() {
+        let s = default_route_script("0.0.0.0/0");
+        assert!(s.contains("-DestinationPrefix '0.0.0.0/0'"));
+        assert!(s.contains("-notlike 'GeekVPN*'") || s.contains("-notlike 'geekvpn0*'"));
+        assert!(s.contains("-notlike 'wintun*'"));
+        let sort = s.find("Sort-Object { $_.RouteMetric + $_.InterfaceMetric }").expect("sorted by metric");
+        assert!(sort < s.find("Select-Object -First 1").unwrap(), "sorted before the first is taken");
+        assert!(default_route_script("::/0").contains("-DestinationPrefix '::/0'"));
+    }
+
+    #[test]
+    fn route_lines_parse() {
+        assert_eq!(parse_default_route("Wi-Fi 2|192.168.1.1\r\n"), Some(("Wi-Fi 2".into(), "192.168.1.1".into())));
+        assert_eq!(parse_default_route("Ethernet|0.0.0.0"), Some(("Ethernet".into(), "0.0.0.0".into())));
+        assert_eq!(parse_default_route(""), None);
+        assert_eq!(parse_default_route("|10.0.0.1"), None);
+    }
+}
 
 #[cfg(test)]
 mod credential_tests {
