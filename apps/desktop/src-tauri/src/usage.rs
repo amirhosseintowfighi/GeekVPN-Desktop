@@ -102,6 +102,12 @@ impl Usage {
         b.saved = Some(Instant::now());
     }
 
+    /// Bytes booked from `start` (a local day) on, today included.
+    pub fn bytes_since(&self, start: NaiveDate) -> u64 {
+        let from = start.to_string();
+        self.book.lock().map(|b| b.days.range(from..).map(|(_, v)| *v).sum()).unwrap_or(0)
+    }
+
     /// The last `n` days up to today, oldest first, zeros included.
     fn last_days(&self, n: i64, today: NaiveDate) -> Vec<Day> {
         let b = self.book.lock().map(|b| b.days.clone()).unwrap_or_default();
@@ -151,6 +157,8 @@ mod tests {
         u.flush();
 
         let again = Usage::load(path);
+        assert_eq!(again.bytes_since(day("2026-09-30")), 1000);
+        assert_eq!(again.bytes_since(day("2026-09-01")), 2000);
         let days = again.last_days(3, day("2026-09-30"));
         assert_eq!(
             days,

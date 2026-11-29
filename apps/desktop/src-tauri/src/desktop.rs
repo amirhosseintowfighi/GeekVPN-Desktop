@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use geek_config::Route;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
@@ -28,8 +29,17 @@ const SHORTCUT: &str = "CommandOrControl+Shift+K";
 pub struct DesktopState {
     close_to_tray: AtomicBool,
     toggle: MenuItem<tauri::Wry>,
+    /// «مسیر ترافیک» in the tray menu, one tick per route.
+    routes: Vec<(Route, CheckMenuItem<tauri::Wry>)>,
     tray: TrayIcon,
 }
+
+/// The tray's routes: menu id, route, label.
+const ROUTES: [(&str, Route, &str); 3] = [
+    ("route:smart", Route::Smart, "هوشمند (سایت‌های ایرانی مستقیم)"),
+    ("route:global", Route::Global, "سراسری (همه از VPN)"),
+    ("route:direct", Route::Direct, "مستقیم (هیچ‌چیز از VPN)"),
+];
 
 fn icon(name: &str) -> Option<Image<'static>> {
     let bytes: &'static [u8] = match name {
@@ -46,7 +56,15 @@ pub fn setup(app: &tauri::App, data: &Persisted, resume: bool) -> tauri::Result<
     let toggle = MenuItem::with_id(handle, "toggle", "اتصال", true, None::<&str>)?;
     let open = MenuItem::with_id(handle, "open", "باز کردن GeekVPN", true, None::<&str>)?;
     let quit = MenuItem::with_id(handle, "quit", "خروج از GeekVPN", true, None::<&str>)?;
-    let menu = Menu::with_items(handle, &[&toggle, &open, &PredefinedMenuItem::separator(handle)?, &quit])?;
+    // The Android Quick Settings route tile, beside the clock: the running
+    // connection changes route in place.
+    let routes = ROUTES
+        .iter()
+        .map(|(id, r, label)| CheckMenuItem::with_id(handle, *id, *label, true, data.route == *r, None::<&str>).map(|i| (*r, i)))
+        .collect::<tauri::Result<Vec<_>>>()?;
+    let items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = routes.iter().map(|(_, i)| i as &dyn tauri::menu::IsMenuItem<tauri::Wry>).collect();
+    let route_menu = Submenu::with_items(handle, "مسیر ترافیک", true, &items)?;
+    let menu = Menu::with_items(handle, &[&toggle, &route_menu, &open, &PredefinedMenuItem::separator(handle)?, &quit])?;
 
     let mut tray = TrayIconBuilder::with_id(TRAY)
         .tooltip("GeekVPN · قطع")
@@ -58,7 +76,12 @@ pub fn setup(app: &tauri::App, data: &Persisted, resume: bool) -> tauri::Result<
             "toggle" => toggle_connection(app),
             "open" => show_main(app),
             "quit" => app.exit(0),
-            _ => {}
+            id => {
+                if let Some((_, r, _)) = ROUTES.iter().find(|(x, ..)| *x == id) {
+                    let (app, r) = (app.clone(), *r);
+                    tauri::async_runtime::spawn(async move { crate::servers::set_route(&app, r).await });
+                }
+            }
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = event {
@@ -70,7 +93,7 @@ pub fn setup(app: &tauri::App, data: &Persisted, resume: bool) -> tauri::Result<
     }
     let tray = tray.build(app)?;
 
-    app.manage(DesktopState { close_to_tray: AtomicBool::new(data.close_to_tray), toggle, tray });
+    app.manage(DesktopState { close_to_tray: AtomicBool::new(data.close_to_tray), toggle, routes, tray });
     apply(handle, data);
 
     // Started by autostart: stay in the tray.
@@ -96,10 +119,14 @@ pub fn setup(app: &tauri::App, data: &Persisted, resume: bool) -> tauri::Result<
     Ok(())
 }
 
-/// Settings that take effect at once: close-to-tray and the shortcut.
+/// Settings that take effect at once: close-to-tray, the shortcut, and the
+/// tray menu's route ticks (set again after a click, which toggles them).
 pub fn apply(app: &AppHandle, data: &Persisted) {
     if let Some(d) = app.try_state::<DesktopState>() {
         d.close_to_tray.store(data.close_to_tray, Ordering::SeqCst);
+        for (r, item) in &d.routes {
+            let _ = item.set_checked(data.route == *r);
+        }
     }
     #[cfg(desktop)]
     {

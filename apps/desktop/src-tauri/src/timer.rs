@@ -86,7 +86,7 @@ pub fn watch(app: AppHandle) {
                 }
                 Tick::Disconnect => {
                     set(&app, None);
-                    servers.tunnel.disconnect(&app).await;
+                    servers.tunnel.disconnect_for(&app, crate::history::End::Timer).await;
                     notify(&app, "قطع خودکار", "زمانی که برای اتصال گذاشته بودی تمام شد و VPN قطع شد.");
                 }
             }
