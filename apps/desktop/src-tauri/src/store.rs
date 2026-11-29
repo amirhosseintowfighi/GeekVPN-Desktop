@@ -224,7 +224,10 @@ impl Store {
     }
 
     /// Written atomically (temp file, fsync, then rename): a crash or power
-    /// cut mid-write must not cost the user their server list.
+    /// cut mid-write must not cost the user their server list. The links and
+    /// subscription URLs in it are credentials, so on Linux and macOS the
+    /// file is the user's alone (0600), not world-readable by the umask.
+    /// On Windows it lives in the user's own profile, which is already so.
     pub fn save(&self) -> Result<(), String> {
         let tmp = self.path.with_extension("json.tmp");
         if let Some(dir) = self.path.parent() {
@@ -232,7 +235,21 @@ impl Store {
         }
         let bytes = serde_json::to_vec_pretty(&self.data).map_err(|e| e.to_string())?;
         {
-            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.mode(0o600);
+            }
+            let mut f = open.open(&tmp).map_err(|e| e.to_string())?;
+            // `mode` only applies to a new file: a temp left by an older
+            // version keeps its bits unless they are set here.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+            }
             use std::io::Write;
             f.write_all(&bytes).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
@@ -418,6 +435,22 @@ mod tests {
         s.save().unwrap();
         let back = Store::load(s.path.clone());
         assert_eq!(back.servers().len(), 1);
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    /// The links are credentials: other users of the machine must not read them.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_read_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut s = store_with(&[A]);
+        s.path = std::env::temp_dir().join(format!("geek-store-mode-{}.json", std::process::id()));
+        // A file from an older version, readable by everyone.
+        std::fs::write(&s.path, b"{}").unwrap();
+        std::fs::set_permissions(&s.path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        s.save().unwrap();
+        let mode = std::fs::metadata(&s.path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
         let _ = std::fs::remove_file(&s.path);
     }
 }

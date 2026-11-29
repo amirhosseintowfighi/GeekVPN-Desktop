@@ -74,12 +74,30 @@ pub fn install_dir() -> PathBuf {
 pub fn state_dir() -> PathBuf {
     PathBuf::from("/Library/Application Support/GeekVPN Helper")
 }
+/// Not under `%ProgramData%`: a folder created there inherits an ACE that
+/// lets every user create files and folders in it, and any user can create
+/// `%ProgramData%\GeekVPN` before the service does and own it. The helper
+/// writes hev's config (`hev.yml`, which also names hev's log and pid
+/// files) and `state.json` here and runs hev as SYSTEM with them, so a user
+/// who could plant or swap them could have SYSTEM write files where they
+/// choose, or hold a strict kill switch on at boot. The install directory
+/// under Program Files is writable only by SYSTEM and Administrators
+/// (WireGuard keeps its data the same way).
 #[cfg(windows)]
 pub fn state_dir() -> PathBuf {
-    let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("GeekVPN").join("helper")
+    install_dir().join("data")
 }
 #[cfg(not(any(target_os = "macos", windows)))]
 pub fn state_dir() -> PathBuf {
     PathBuf::from("/var/lib/geekvpn-helper")
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn state_lives_under_the_install_directory() {
+        assert!(super::state_dir().starts_with(super::install_dir()));
+        let program_data = std::env::var_os("ProgramData").map(std::path::PathBuf::from).unwrap_or_default();
+        assert!(program_data.as_os_str().is_empty() || !super::state_dir().starts_with(program_data));
+    }
 }
