@@ -143,6 +143,7 @@ fn tun_spec(route: Route, apps: AppRouting) -> TunSpec {
         bypass: vec![],
         dns: String::new(),
         block_ipv6: false,
+        sites: Default::default(),
     }
 }
 
@@ -426,4 +427,31 @@ fn singbox_json_config_imports_as_links() {
 fn plain_text_is_not_taken_for_a_config() {
     assert!(parse_subscription("hello world").is_empty());
     assert!(parse_subscription("{\"not\": \"a config\"}").is_empty());
+}
+
+#[test]
+fn geosite_rules_reach_both_engines() {
+    use std::collections::BTreeMap;
+    let rule = CustomRule { value: "geosite:category-ads-all".into(), action: RuleAction::Block };
+    assert_eq!(parse_rule(" GeoSite:Category-Ads-All "), Ok(RuleTarget::Geosite("category-ads-all".into())));
+    assert!(parse_rule("geosite:bad name").is_err());
+    let x = crate::rules::xray_rules(std::slice::from_ref(&rule));
+    assert_eq!(x[0]["domain"][0], "geosite:category-ads-all");
+    assert_eq!(x[0]["outboundTag"], "block");
+    // sing-box: the list's own entries; a list the file lacks is skipped.
+    let mut sites = BTreeMap::new();
+    sites.insert("category-ads-all".to_string(), RuleLists { domain_suffix: vec!["doubleclick.net".into()], ..Default::default() });
+    let (route, dns) = crate::rules::singbox_rules(std::slice::from_ref(&rule), &sites);
+    assert_eq!(route[0]["domain_suffix"][0], "doubleclick.net");
+    assert_eq!(route[0]["action"], "reject");
+    assert_eq!(dns[0]["rcode"], "NXDOMAIN");
+    assert!(crate::rules::singbox_rules(&[rule], &BTreeMap::new()).0.is_empty());
+}
+
+#[test]
+fn ads_list_is_in_the_shipped_geo_file() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/desktop/src-tauri/resources/geo/geosite.dat");
+    let Ok(file) = std::fs::read(path) else { return };
+    let ads = crate::site_rules(&file, "category-ads-all").unwrap();
+    assert!(ads.domain_suffix.len() + ads.domain.len() > 100);
 }

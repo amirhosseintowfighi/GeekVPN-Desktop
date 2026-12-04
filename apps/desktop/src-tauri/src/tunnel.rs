@@ -574,6 +574,7 @@ impl Tunnel {
             bypass,
             dns: opts.tuning.dns.clone(),
             block_ipv6: opts.tuning.block_ipv6,
+            sites: self.sites(&opts.rules).await,
         };
         let info: TunInfo = helper
             .call(Request::TunStart { spec: Box::new(spec), kill_switch: opts.kill_switch }, Duration::from_secs(30))
@@ -640,6 +641,32 @@ impl Tunnel {
             .await
             .cloned()
             .map_err(|e: String| format!("فهرست سایت‌های ایران خوانده نشد؛ برنامه را دوباره نصب کن. ({e})"))
+    }
+
+    /// The `geosite:` lists the customer's rules name, read from the
+    /// shipped file for sing-box. A name the file lacks is left out (and
+    /// its rule with it).
+    async fn sites(&self, rules: &[geek_config::CustomRule]) -> std::collections::BTreeMap<String, RuleLists> {
+        let names: Vec<String> = rules.iter().filter_map(|r| r.value.strip_prefix("geosite:").map(str::to_string)).collect();
+        if names.is_empty() {
+            return Default::default();
+        }
+        let geo = self.geo.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(file) = std::fs::read(geo.join("geosite.dat")) else { return Default::default() };
+            names
+                .into_iter()
+                .filter_map(|n| match geek_config::site_rules(&file, &n) {
+                    Ok(l) => Some((n, l)),
+                    Err(e) => {
+                        eprintln!("geekvpn: geosite rule skipped: {e}");
+                        None
+                    }
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Ok(Some(note)) when this desktop has no proxy setting to change: the

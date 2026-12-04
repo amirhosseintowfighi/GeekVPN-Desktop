@@ -14,7 +14,7 @@ export type Failover = "off" | "lost" | "1000" | "2000" | "3000";
 export type RuleAction = "direct" | "proxy" | "block";
 
 export interface CustomRule {
-  /** `example.com` (and its subdomains), `full:…`, `keyword:…`, an IP or CIDR. */
+  /** `example.com` (and its subdomains), `full:…`, `keyword:…`, `geosite:…`, an IP or CIDR. */
   value: string;
   action: RuleAction;
 }
@@ -202,6 +202,7 @@ export const servers = {
   removeSource: (id: string) => call<ServersView>("servers_remove_source", { id }),
   set: (settings: ServerSettings) => call<ServersView>("servers_set", { settings }),
   test: () => call<ServersView>("servers_test"),
+  cancelTest: () => call<void>("servers_test_cancel"),
   onChanged: (f: () => void) => on<null>("servers://changed", () => f()),
   onDelay: (f: (r: { id: string; ms: number }) => void) => on("servers://delay", f),
 };

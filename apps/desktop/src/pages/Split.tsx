@@ -52,7 +52,7 @@ function Rules({ rules }: { rules: CustomRule[] }) {
     <>
       <span className="text-xs leading-[1.8] text-ink-2">
         بر مسیر هوشمند و حالت‌ها مقدم است. دامنه زیردامنه‌هایش را هم می‌گیرد؛ <span dir="ltr">full:</span> فقط خود دامنه، <span dir="ltr">keyword:</span> هر
-        دامنه‌ای که آن کلمه را دارد.
+        دامنه‌ای که آن کلمه را دارد. برای حذف تبلیغات، <span dir="ltr">geosite:category-ads-all</span> را «مسدود» کن.
       </span>
       <div className="-mx-1 flex max-h-[300px] flex-col gap-1.5 overflow-y-auto px-1">
         {rules.length === 0 && <span className="py-3 text-center text-[13px] text-ink-2">هنوز قانونی نداری.</span>}

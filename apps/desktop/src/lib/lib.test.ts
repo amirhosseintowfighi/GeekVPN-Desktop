@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { faDigits } from "./fa";
 import { ago, bytes, countryCode, daysLeft, elapsed, plainName, speed } from "./format";
-import { NAV, shortcutTarget } from "./nav";
+import { NAV, shortcutAction, shortcutTarget } from "./nav";
 
 const key = (code: string, mods: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {}) => ({
   code,
@@ -16,6 +16,15 @@ describe("faDigits", () => {
   it("turns digits and the decimal point Persian", () => {
     expect(faDigits("12.4")).toBe("۱۲٫۴");
     expect(faDigits(1011788123)).toBe("۱۰۱۱۷۸۸۱۲۳");
+  });
+});
+
+describe("shortcutAction", () => {
+  it("maps Ctrl+T to a test and Ctrl+U to an update", () => {
+    expect(shortcutAction(key("KeyT", { ctrlKey: true }), false)).toBe("test");
+    expect(shortcutAction(key("KeyU", { metaKey: true }), true)).toBe("refresh");
+    expect(shortcutAction(key("KeyT", { ctrlKey: true, shiftKey: true }), false)).toBeNull();
+    expect(shortcutAction(key("KeyT"), false)).toBeNull();
   });
 });
 

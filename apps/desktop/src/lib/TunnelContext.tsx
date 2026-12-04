@@ -98,6 +98,11 @@ export function TunnelProvider({ children }: { children: ReactNode }) {
       if (v) setView(v);
     },
     test: async () => {
+      // A second press while a test runs stops it; the results so far stay.
+      if (testing) {
+        await servers.cancelTest().catch(() => {});
+        return;
+      }
       setTesting(true);
       const v = await guard(() => servers.test());
       if (v) setView(v);

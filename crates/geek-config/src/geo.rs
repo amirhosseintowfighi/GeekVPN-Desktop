@@ -51,6 +51,14 @@ pub fn iran_rules(geoip: &[u8], geosite: &[u8]) -> Result<RuleLists, GeoError> {
     Ok(r)
 }
 
+/// One `geosite:` list (`category-ads-all`, `google`…) out of the shipped
+/// file, for sing-box, which no longer reads Xray's geo files.
+pub fn site_rules(geosite: &[u8], code: &str) -> Result<RuleLists, GeoError> {
+    let mut r = RuleLists::default();
+    add_sites(geosite, &code.to_ascii_uppercase(), &mut r)?;
+    Ok(r)
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
 }
