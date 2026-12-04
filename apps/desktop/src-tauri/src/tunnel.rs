@@ -45,6 +45,9 @@ const RACE_MAX: usize = 8;
 /// Slow but working servers on filtered networks answer well inside this;
 /// a dead one never does.
 const RACE_TIMEOUT_MS: i64 = 7000;
+/// Live checks while connected, and how often the network is looked at.
+const HEALTH_EVERY: Duration = Duration::from_secs(30);
+const NET_EVERY: Duration = Duration::from_secs(3);
 /// One live check through the running connection.
 const VERIFY_TIMEOUT_MS: i64 = 7000;
 
@@ -873,42 +876,119 @@ impl Tunnel {
         Ok(delay)
     }
 
-    /// While connected: the running connection's real delay every half
-    /// minute (after twenty seconds to settle); when it turns bad by the
-    /// failover threshold, the servers are retested and the connection
-    /// moves to the best one (the Android app's `FailoverMonitor`).
+    /// While connected, once a second: a live check every 30 seconds (and 5
+    /// seconds after a miss), and a check within seconds after the computer
+    /// wakes from sleep or the network changes. Two misses in a row, or a
+    /// miss after such an event, start a recovery: the same server again
+    /// first (a fresh connection usually fixes a stale one), then, with
+    /// «خودکار», the fastest servers that answer, without dropping the
+    /// current connection until one does. «Failover» (slow, not only dead)
+    /// still applies on top, as before.
     fn monitor(self: Arc<Self>, app: AppHandle, core: Arc<CoreProcess>, since: u64) {
         tauri::async_runtime::spawn(async move {
             let mut threshold = geek_config::FailoverThreshold::Off;
             let mut policy = geek_config::FailoverPolicy::new(threshold);
-            tokio::time::sleep(Duration::from_secs(20)).await;
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_tick = Instant::now();
+            // Twenty seconds to settle after connecting.
+            let mut next_health = Instant::now() + Duration::from_secs(20);
+            let mut next_net = Instant::now() + NET_EVERY;
+            let mut net: Option<String> = None;
+            let mut health = crate::resilience::Health::default();
             loop {
+                tick.tick().await;
                 let still = matches!(&*self.state.lock().await, TunnelState::On { .. }) && self.since().await == Some(since);
                 if !still || !core.is_alive() {
                     return;
                 }
-                let wanted = {
+                let now = Instant::now();
+                if crate::resilience::slept(now.duration_since(last_tick)) {
+                    health.event(crate::resilience::Event::Woke);
+                    next_health = now + Duration::from_secs(3);
+                    next_net = now + Duration::from_secs(5);
+                    net = None;
+                }
+                last_tick = now;
+                if now >= next_net {
+                    next_net = now + NET_EVERY;
+                    if let Ok(n) = tauri::async_runtime::spawn_blocking(crate::scan::current_network).await {
+                        if crate::resilience::network_changed(net.as_deref(), &n.key) {
+                            health.event(crate::resilience::Event::NetworkChanged);
+                            next_health = now + Duration::from_secs(3);
+                        }
+                        net = Some(n.key);
+                    }
+                }
+                if now < next_health {
+                    continue;
+                }
+                let ms = core
+                    .call("core.delay", json!({ "url": probe_url(), "timeoutMs": VERIFY_TIMEOUT_MS }), Duration::from_millis(VERIFY_TIMEOUT_MS as u64 + 3000))
+                    .await
+                    .ok()
+                    .and_then(|v| v["ms"].as_i64())
+                    .unwrap_or(-1);
+                if self.since().await != Some(since) {
+                    return;
+                }
+                let (wanted, auto) = {
                     let s = app.state::<crate::servers::ServersState>();
                     let store = s.store.lock().await;
-                    if store.data.auto_select { store.data.failover } else { geek_config::FailoverThreshold::Off }
+                    (if store.data.auto_select { store.data.failover } else { geek_config::FailoverThreshold::Off }, store.data.auto_select)
                 };
                 if wanted != threshold {
                     threshold = wanted;
                     policy = geek_config::FailoverPolicy::new(threshold);
                 }
-                if threshold != geek_config::FailoverThreshold::Off {
-                    let ms = match core.call("core.delay", json!({ "url": probe_url() }), Duration::from_secs(15)).await {
-                        Ok(v) => v["ms"].as_i64().unwrap_or(-1),
-                        Err(_) => -1,
-                    };
-                    if policy.on_check(ms, now_ms() as i64) {
-                        crate::servers::failover(&app).await;
-                        policy.on_failover(now_ms() as i64);
-                    }
+                if ms > 0 {
+                    self.set_delay(&app, ms).await;
                 }
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                if policy.on_check(ms, now_ms() as i64) {
+                    crate::servers::failover(&app).await;
+                    policy.on_failover(now_ms() as i64);
+                    health = crate::resilience::Health::default();
+                    next_health = Instant::now() + HEALTH_EVERY;
+                    continue;
+                }
+                next_health = Instant::now()
+                    + match health.on_check(ms > 0) {
+                        crate::resilience::Verdict::Fine => HEALTH_EVERY,
+                        crate::resilience::Verdict::LookAgain => Duration::from_secs(5),
+                        crate::resilience::Verdict::Recover(why) => {
+                            self.recover_connection(&app, &core, since, auto, why).await;
+                            HEALTH_EVERY
+                        }
+                    };
             }
         });
+    }
+
+    /// The connection stopped answering: the same server on a fresh start
+    /// first, then (with «خودکار») the fastest others. Told once per outage.
+    async fn recover_connection(self: &Arc<Self>, app: &AppHandle, core: &CoreProcess, since: u64, auto: bool, why: crate::resilience::Why) {
+        let Some(live) = self.live.lock().await.clone() else { return };
+        let name = match &*self.state.lock().await {
+            TunnelState::On { server_name, .. } => server_name.clone(),
+            _ => return,
+        };
+        eprintln!("geekvpn: {name} stopped answering ({why:?}); recovering");
+        if core.call("core.start", json!({ "config": live.config }), Duration::from_secs(15)).await.is_ok() {
+            if let Ok(ms) = verify_retry(core).await {
+                if self.since().await == Some(since) {
+                    self.set_delay(app, ms).await;
+                    crate::desktop::notify(app, "اتصال برگشت", &format!("{} {} دوباره جواب می‌دهد.", why.when(), crate::desktop::plain(&name)));
+                }
+                return;
+            }
+        }
+        if self.since().await != Some(since) {
+            return;
+        }
+        if auto && crate::servers::failover(app).await {
+            return;
+        }
+        crate::desktop::notify(app, "سرور جواب نمی‌دهد", &format!("{} {} جواب نمی‌دهد. هر ۳۰ ثانیه دوباره بررسی می‌شود؛ شبکه را چک کن یا سرور دیگری انتخاب کن.", why.when(), crate::desktop::plain(&name)));
     }
 
     async fn since(&self) -> Option<u64> {

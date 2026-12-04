@@ -619,14 +619,15 @@ pub async fn connect(app: &AppHandle) -> Result<(), String> {
 /// are raced and the winner takes over in place. With no results yet, a
 /// test runs first. Nothing answering means the network itself is the
 /// likely problem: stay put.
-pub async fn failover(app: &AppHandle) {
+/// True when the connection moved.
+pub async fn failover(app: &AppHandle) -> bool {
     let state = app.state::<ServersState>();
     let current = match &*state.tunnel.state.lock().await {
         TunnelState::On { server_id, .. } => server_id.clone(),
-        _ => return,
+        _ => return false,
     };
     if state.store.lock().await.fastest().is_empty() && servers_test(app.clone(), state.clone()).await.is_err() {
-        return;
+        return false;
     }
     let network = tauri::async_runtime::spawn_blocking(crate::scan::current_network).await.map(|n| n.key).unwrap_or_default();
     let others: Vec<Candidate> = {
@@ -641,19 +642,24 @@ pub async fn failover(app: &AppHandle) {
             })
             .collect()
     };
-    if let Ok(server) = state.tunnel.switch_best(app, &others).await {
-        let mut store = state.store.lock().await;
-        store.data.selected = Some(server.id.clone());
-        let _ = store.save();
-        drop(store);
-        crate::desktop::notify(app, "سرور عوض شد", &format!("اتصال کند شده بود؛ به {} منتقل شد.", crate::desktop::plain(&server.name)));
-    }
+    let moved = match state.tunnel.switch_best(app, &others).await {
+        Ok(server) => {
+            let mut store = state.store.lock().await;
+            store.data.selected = Some(server.id.clone());
+            let _ = store.save();
+            drop(store);
+            crate::desktop::notify(app, "سرور عوض شد", &format!("اتصال خوب کار نمی‌کرد؛ به {} منتقل شد.", crate::desktop::plain(&server.name)));
+            true
+        }
+        Err(_) => false,
+    };
     // Fresh numbers for the list and for the next failover.
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<ServersState>();
         let _ = servers_test(app.clone(), state).await;
     });
+    moved
 }
 
 /// «توقف تست»: every running delay test stops; what already answered stays.

@@ -8,6 +8,7 @@ mod leak;
 mod lock;
 mod networks;
 mod report;
+mod resilience;
 mod scan;
 mod servers;
 mod shop;
