@@ -311,7 +311,7 @@ pub async fn servers_add(
     } else {
         let parsed: Vec<Server> = parse_subscription(text);
         if parsed.is_empty() {
-            return Err("لینکی که برنامه بشناسد پیدا نشد (vless، vmess، trojan، ss یا لینک اشتراک).".into());
+            return Err("لینکی که برنامه بشناسد پیدا نشد (vless، vmess، trojan، ss، hysteria2، wireguard، کانفیگ Clash/sing-box یا لینک اشتراک).".into());
         }
         let mut store = state.store.lock().await;
         let manual = match store.data.sources.iter().position(|s| matches!(s.kind, SourceKind::Manual)) {

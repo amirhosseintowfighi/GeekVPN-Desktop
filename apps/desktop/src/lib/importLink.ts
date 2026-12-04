@@ -1,7 +1,7 @@
 import jsQR from "jsqr";
 import type { ServersView } from "./servers";
 
-const PREFIXES = ["vless://", "vmess://", "trojan://", "ss://", "wireguard://", "wg://", "https://", "http://"];
+const PREFIXES = ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "wireguard://", "wg://", "https://", "http://"];
 
 /**
  * The link to offer from copied text: a config, or an https subscription.
