@@ -1,3 +1,4 @@
+import { faDigits } from "./fa";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { inTauri } from "./platform";
@@ -70,12 +71,26 @@ export type SourceKind =
   | { kind: "link" }
   | { kind: "manual" };
 
+/** What a subscription link's own headers say about it. */
+export interface SubMeta {
+  upload?: number | null;
+  download?: number | null;
+  total?: number | null;
+  /** Unix seconds. */
+  expire?: number | null;
+  title?: string | null;
+  updateHours?: number | null;
+  supportUrl?: string | null;
+  webPageUrl?: string | null;
+}
+
 export type Source = {
   id: string;
   name: string;
   url: string | null;
   links: string[];
   updatedAt: number | null;
+  meta?: SubMeta | null;
 } & SourceKind;
 
 export interface ServersView {
@@ -312,4 +327,25 @@ export function withDelay(list: ServerView[], id: string, ms: number, byPing: bo
   return [...next].sort(
     (a, b) => Number(b.favorite) - Number(a.favorite) || ping(a) - ping(b) || (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0),
   );
+}
+
+/**
+ * A link's traffic and time left as short Persian lines («۲۴٫۵ از ۲۰۰ گیگ»,
+ * «۲۸ روز مانده»), or nothing when its panel sends neither.
+ */
+export function metaLines(meta: SubMeta | null | undefined, nowSec = Date.now() / 1000): string[] {
+  if (!meta) return [];
+  const out: string[] = [];
+  const gib = (b: number) => {
+    const g = b / 1024 ** 3;
+    return faDigits(g >= 100 ? g.toFixed(0) : g.toFixed(1).replace(/\.0$/, ""));
+  };
+  const used = meta.upload != null || meta.download != null ? (meta.upload ?? 0) + (meta.download ?? 0) : null;
+  if (meta.total && meta.total > 0) out.push(`${gib(used ?? 0)} از ${gib(meta.total)} گیگ`);
+  else if (used !== null) out.push(`${gib(used)} گیگ مصرف · بدون محدودیت حجم`);
+  if (meta.expire && meta.expire > 0) {
+    const days = Math.ceil((meta.expire - nowSec) / 86400);
+    out.push(days > 0 ? `${faDigits(String(days))} روز مانده` : "منقضی شده");
+  }
+  return out;
 }

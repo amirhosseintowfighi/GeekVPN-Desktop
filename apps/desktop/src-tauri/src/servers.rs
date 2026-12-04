@@ -20,6 +20,8 @@ pub const DELAY: &str = "servers://delay";
 /// Servers tested at once. Each is an in-process instance with no ports,
 /// so this is bounded by the network, not by the machine.
 const TEST_CONCURRENCY: usize = 32;
+/// Hours between updates of a link whose provider names no interval.
+const LINK_UPDATE_HOURS: u32 = 12;
 /// A server that has not answered by then is blocked or too slow to use.
 const TEST_TIMEOUT_MS: u64 = 6000;
 
@@ -105,6 +107,7 @@ pub async fn servers_refresh(
 ) -> Result<ServersView, String> {
     let api = auth.session.api().clone();
     let mut problems = Vec::new();
+    let via = state.tunnel.local_proxies().await;
 
     if auth.session.user().await.is_some() {
         let cards = auth
@@ -116,22 +119,29 @@ pub async fn servers_refresh(
             .await
             .map_err(|e| e.user_message())?;
         let previous: Vec<Source> = state.store.lock().await.data.sources.clone();
+        // Every service at once: the slowest one sets the pace, not the sum.
+        let fetched = futures_util::future::join_all(cards.iter().map(|card| {
+            let (api, via) = (api.clone(), via.clone());
+            async move {
+                let url = card.subscription_url.clone().filter(|u| !u.trim().is_empty())?;
+                // Expired or suspended services keep their card but offer no servers.
+                let body = if card.state == "active" { Some(subscription_body(&api, &url, &via).await.map(|(b, _)| b)) } else { None };
+                Some((url, body))
+            }
+        }))
+        .await;
         let mut account = Vec::new();
-        for card in cards {
-            let Some(url) = card.subscription_url.clone().filter(|u| !u.trim().is_empty()) else { continue };
+        for (card, got) in cards.into_iter().zip(fetched) {
+            let Some((url, body)) = got else { continue };
             let id = format!("geek-{}", card.subscription_id);
             let old_links = previous.iter().find(|s| s.id == id).map(|s| s.links.clone()).unwrap_or_default();
-            // Expired or suspended services keep their card but offer no servers.
-            let links = if card.state == "active" {
-                match subscription_body(&api, &url).await {
-                    Ok(body) => parse_subscription(&body).into_iter().map(|s| s.link).collect(),
-                    Err(e) => {
-                        problems.push(e.user_message());
-                        old_links
-                    }
+            let links = match body {
+                Some(Ok(body)) => parse_subscription(&body).into_iter().map(|s| s.link).collect(),
+                Some(Err(e)) => {
+                    problems.push(e.user_message());
+                    old_links
                 }
-            } else {
-                Vec::new()
+                None => Vec::new(),
             };
             account.push(Source {
                 id,
@@ -148,6 +158,7 @@ pub async fn servers_refresh(
                 url: Some(url),
                 links,
                 updated_at: Some(now()),
+                meta: None,
             });
         }
         let mut store = state.store.lock().await;
@@ -156,6 +167,21 @@ pub async fn servers_refresh(
         store.data.sources = account.into_iter().chain(manual).collect();
     }
 
+    problems.extend(refresh_links(&app, &state, &api, None).await);
+    let v = changed(&app, &state).await?;
+    match problems.first() {
+        // Partial success still returns the list; the UI shows the problem.
+        Some(p) if v.servers.is_empty() => Err(p.clone()),
+        _ => Ok(v),
+    }
+}
+
+/// Downloads the customer's own subscription links (all, or those in
+/// `only`) at once, each over every route, and keeps what their headers
+/// say. A link that cannot be fetched keeps its last servers. The problems,
+/// in the customer's words.
+pub async fn refresh_links(app: &AppHandle, state: &ServersState, api: &geek_api::ApiClient, only: Option<&[String]>) -> Vec<String> {
+    let via = state.tunnel.local_proxies().await;
     let links: Vec<(String, String)> = state
         .store
         .lock()
@@ -163,31 +189,94 @@ pub async fn servers_refresh(
         .data
         .sources
         .iter()
-        .filter(|s| matches!(s.kind, SourceKind::Link))
+        .filter(|s| matches!(s.kind, SourceKind::Link) && only.is_none_or(|o| o.contains(&s.id)))
         .filter_map(|s| s.url.clone().map(|u| (s.id.clone(), u)))
         .collect();
-    for (id, url) in links {
-        match subscription_body(&api, &url).await {
-            Ok(body) => {
-                let fresh: Vec<String> = parse_subscription(&body).into_iter().map(|s| s.link).collect();
-                if let Some(src) = state.store.lock().await.data.sources.iter_mut().find(|s| s.id == id) {
-                    src.links = fresh;
-                    src.updated_at = Some(now());
-                }
-            }
-            Err(e) => problems.push(e.user_message()),
-        }
-    }
+    let fetched = futures_util::future::join_all(links.iter().map(|(_, url)| subscription_body(api, url, &via))).await;
+    let mut problems = Vec::new();
     {
         let mut store = state.store.lock().await;
-        crate::desktop::check_expiry(&app, &mut store.data);
+        for ((id, url), got) in links.into_iter().zip(fetched) {
+            match got {
+                Ok((body, meta)) => {
+                    let fresh: Vec<String> = parse_subscription(&body).into_iter().map(|s| s.link).collect();
+                    if let Some(src) = store.data.sources.iter_mut().find(|s| s.id == id) {
+                        // An empty answer keeps the last servers: a panel
+                        // briefly returning nothing must not empty the list.
+                        if !fresh.is_empty() {
+                            src.links = fresh;
+                        }
+                        src.updated_at = Some(now());
+                        // The provider's own title replaces the host name.
+                        if let Some(t) = meta.title.clone().filter(|_| src.name == host_of(&url)) {
+                            src.name = t;
+                        }
+                        src.meta = (!meta.is_empty()).then_some(meta);
+                    }
+                }
+                Err(e) => problems.push(e.user_message()),
+            }
+        }
+        crate::desktop::check_expiry(app, &mut store.data);
+        let _ = store.save();
     }
-    let v = changed(&app, &state).await?;
-    match problems.first() {
-        // Partial success still returns the list; the UI shows the problem.
-        Some(p) if v.servers.is_empty() => Err(p.clone()),
-        _ => Ok(v),
-    }
+    problems
+}
+
+fn host_of(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default()
+}
+
+/// Every few minutes: links whose update interval has passed (the
+/// provider's own `profile-update-interval`, else 12 hours) are downloaded
+/// again, and their servers retested if anything changed.
+pub fn watch_links(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            let state = app.state::<ServersState>();
+            let due: Vec<String> = {
+                let store = state.store.lock().await;
+                let now = now();
+                store
+                    .data
+                    .sources
+                    .iter()
+                    .filter(|s| matches!(s.kind, SourceKind::Link))
+                    .filter(|s| {
+                        let hours = s.meta.as_ref().and_then(|m| m.update_hours).unwrap_or(LINK_UPDATE_HOURS) as i64;
+                        s.updated_at.is_none_or(|t| now - t >= hours * 3600)
+                    })
+                    .map(|s| s.id.clone())
+                    .collect()
+            };
+            if !due.is_empty() {
+                let before: Vec<Vec<String>> = links_of(&state, &due).await;
+                let api = app.state::<AuthState>().session.api().clone();
+                for p in refresh_links(&app, &state, &api, Some(&due)).await {
+                    eprintln!("geekvpn: subscription update: {p}");
+                }
+                if links_of(&state, &due).await != before {
+                    let _ = changed(&app, &state).await;
+                    let _ = servers_test(app.clone(), app.state::<ServersState>()).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+    });
+}
+
+async fn links_of(state: &ServersState, ids: &[String]) -> Vec<Vec<String>> {
+    let store = state.store.lock().await;
+    ids.iter().map(|id| store.data.sources.iter().find(|s| &s.id == id).map(|s| s.links.clone()).unwrap_or_default()).collect()
+}
+
+/// New servers are tested straight away, in the background.
+fn test_soon(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = servers_test(app.clone(), app.state::<ServersState>()).await;
+    });
 }
 
 /// «افزودن لینک»: a subscription URL, or share links (one or many lines).
@@ -200,22 +289,25 @@ pub async fn servers_add(
 ) -> Result<ServersView, String> {
     let text = text.trim();
     if text.starts_with("http://") || text.starts_with("https://") {
-        let body = subscription_body(auth.session.api(), text).await.map_err(|e| e.user_message())?;
+        let via = state.tunnel.local_proxies().await;
+        let (body, meta) = subscription_body(auth.session.api(), text, &via).await.map_err(|e| e.user_message())?;
         let servers = parse_subscription(&body);
         if servers.is_empty() {
             return Err("این لینک اشتراک سروری که برنامه بشناسد نداشت.".into());
         }
-        let host = url::Url::parse(text).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        let name = meta.title.clone().unwrap_or_else(|| host_of(text));
         let mut store = state.store.lock().await;
         store.data.sources.retain(|s| s.url.as_deref() != Some(text));
         store.data.sources.push(Source {
             id: format!("link-{}", servers[0].id),
-            name: host,
+            name,
             kind: SourceKind::Link,
             url: Some(text.to_string()),
             links: servers.into_iter().map(|s| s.link).collect(),
             updated_at: Some(now()),
+            meta: (!meta.is_empty()).then_some(meta),
         });
+        crate::desktop::check_expiry(&app, &mut store.data);
     } else {
         let parsed: Vec<Server> = parse_subscription(text);
         if parsed.is_empty() {
@@ -232,6 +324,7 @@ pub async fn servers_add(
                     url: None,
                     links: Vec::new(),
                     updated_at: None,
+                    meta: None,
                 });
                 store.data.sources.len() - 1
             }
@@ -243,6 +336,7 @@ pub async fn servers_add(
             }
         }
     }
+    test_soon(&app);
     changed(&app, &state).await
 }
 
@@ -511,23 +605,24 @@ pub async fn tunnel_connect(app: AppHandle) -> Result<(), String> {
 /// A subscription's body. A WGDashboard share page (what the bot hands out
 /// for a WireGuard service, as the URL itself or as the body behind it) has
 /// no config in it: its public `sharePeer/get` API returns the `.conf`.
-pub async fn subscription_body(api: &geek_api::ApiClient, url: &str) -> Result<String, geek_api::ApiError> {
+pub async fn subscription_body(api: &geek_api::ApiClient, url: &str, via: &[String]) -> Result<(String, geek_api::SubMeta), geek_api::ApiError> {
     let api_url = match geek_config::wgdashboard_share_api(url) {
         Some(a) => a,
         None => {
-            let body = api.fetch_subscription(url).await?;
+            let (body, meta) = api.fetch_subscription_meta(url, via).await?;
             match geek_config::wgdashboard_share_api(body.trim()) {
                 Some(a) if body.trim().lines().count() == 1 => a,
-                _ => return Ok(body),
+                _ => return Ok((body, meta)),
             }
         }
     };
-    let answer = api.fetch_subscription(&api_url).await?;
-    geek_config::wgdashboard_conf(&answer).ok_or_else(|| geek_api::ApiError::Http {
+    let (answer, meta) = api.fetch_subscription_meta(&api_url, via).await?;
+    let conf = geek_config::wgdashboard_conf(&answer).ok_or_else(|| geek_api::ApiError::Http {
         status: 404,
         title: "wireguard share".into(),
         message_fa: Some("لینک اشتراک WireGuard منقضی شده یا دیگر معتبر نیست. از ربات لینک تازه بگیر.".into()),
-    })
+    })?;
+    Ok((conf, meta))
 }
 
 /// The same from the tray, the shortcut and auto-connect.

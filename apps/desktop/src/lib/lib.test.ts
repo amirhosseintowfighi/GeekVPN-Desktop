@@ -224,3 +224,17 @@ describe("withDelay", () => {
     expect(l[1]?.delayMs).toBe(10);
   });
 });
+
+import { metaLines } from "./servers";
+
+describe("metaLines", () => {
+  const G = 1024 ** 3;
+  it("says traffic and days left", () => {
+    expect(metaLines({ upload: 0.5 * G, download: 24 * G, total: 200 * G, expire: 10 * 86400 }, 0)).toEqual(["۲۴٫۵ از ۲۰۰ گیگ", "۱۰ روز مانده"]);
+  });
+  it("handles unlimited, expired and nothing", () => {
+    expect(metaLines({ download: 3 * G, expire: 5 }, 100)).toEqual(["۳ گیگ مصرف · بدون محدودیت حجم", "منقضی شده"]);
+    expect(metaLines(null)).toEqual([]);
+    expect(metaLines({ title: "x" })).toEqual([]);
+  });
+});

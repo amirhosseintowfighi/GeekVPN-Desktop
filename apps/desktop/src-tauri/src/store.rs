@@ -59,6 +59,10 @@ pub struct Source {
     pub url: Option<String>,
     pub links: Vec<String>,
     pub updated_at: Option<i64>,
+    /// What the subscription's own headers say (traffic, expiry, title,
+    /// update interval), for links the customer added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<geek_api::SubMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,6 +387,7 @@ mod tests {
             url: None,
             links: links.iter().map(|l| l.to_string()).collect(),
             updated_at: None,
+            meta: None,
         }];
         s
     }
@@ -408,7 +413,7 @@ mod tests {
     #[test]
     fn only_the_active_source_is_used() {
         let mut s = store_with(&[A, B]);
-        s.data.sources.push(Source { id: "x".into(), name: "other".into(), kind: SourceKind::Manual, url: None, links: vec![C.into()], updated_at: None });
+        s.data.sources.push(Source { id: "x".into(), name: "other".into(), kind: SourceKind::Manual, url: None, links: vec![C.into()], updated_at: None, meta: None });
         let id = |l: &str| Server::parse(l).unwrap().id;
         s.data.delays = HashMap::from([(id(A), 300), (id(B), 200), (id(C), 50)]);
         // Nothing picked: the first source with servers.
@@ -492,6 +497,7 @@ mod wire {
             url: None,
             links: vec![],
             updated_at: None,
+            meta: None,
         })
         .unwrap();
         assert_eq!(src["kind"], "account");

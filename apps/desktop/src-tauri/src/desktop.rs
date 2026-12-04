@@ -238,22 +238,38 @@ pub fn check_expiry(app: &AppHandle, data: &mut Persisted) -> bool {
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let mut changed = false;
     for src in &data.sources {
-        let SourceKind::Account { subscription_id, state, expires_at, quota_gib, used_gib, .. } = &src.kind else { continue };
-        if state != "active" || data.expiry_warned.get(subscription_id) == Some(&today) {
+        // Account services, and links whose panel says how much is left.
+        let (key, days, used) = match (&src.kind, &src.meta) {
+            (SourceKind::Account { subscription_id, state, expires_at, quota_gib, used_gib, .. }, _) => {
+                if state != "active" {
+                    continue;
+                }
+                let days = expires_at
+                    .as_deref()
+                    .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
+                    .map(|e| (e.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_hours().max(0) as f64 / 24.0);
+                (subscription_id.clone(), days, quota_gib.filter(|q| *q > 0.0).map(|q| used_gib / q))
+            }
+            (SourceKind::Link, Some(m)) => {
+                let days = m.expire.map(|e| (e as i64 - chrono::Utc::now().timestamp()).max(0) as f64 / 86_400.0);
+                let used = match (m.total, m.used()) {
+                    (Some(t), Some(u)) if t > 0 => Some(u as f64 / t as f64),
+                    _ => None,
+                };
+                (src.id.clone(), days, used)
+            }
+            _ => continue,
+        };
+        if data.expiry_warned.get(&key) == Some(&today) {
             continue;
         }
-        let days = expires_at
-            .as_deref()
-            .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
-            .map(|e| (e.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_hours().max(0) as f64 / 24.0);
-        let used = quota_gib.filter(|q| *q > 0.0).map(|q| used_gib / q);
         let text = match (days, used) {
             (Some(d), _) if d <= 3.0 => format!("{} روز تا پایان «{}» مانده است.", fa_digits(&(d.ceil() as i64).to_string()), src.name),
             (_, Some(u)) if u >= 0.8 => format!("{}٪ حجم «{}» مصرف شده است.", fa_digits(&((u * 100.0).round() as i64).to_string()), src.name),
             _ => continue,
         };
         notify(app, "سرویس رو به پایان است", &text);
-        data.expiry_warned.insert(subscription_id.clone(), today.clone());
+        data.expiry_warned.insert(key, today.clone());
         changed = true;
     }
     changed

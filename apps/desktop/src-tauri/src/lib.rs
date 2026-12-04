@@ -169,6 +169,7 @@ pub fn run() {
             desktop::setup(app, &settings, resume)?;
             deeplink::setup(app);
             networks::watch(app.handle().clone());
+            servers::watch_links(app.handle().clone());
             app.manage(timer::TimerState::default());
             timer::watch(app.handle().clone());
             Ok(())

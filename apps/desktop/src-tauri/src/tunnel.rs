@@ -531,6 +531,16 @@ impl Tunnel {
         Ok(pool[i].server.clone())
     }
 
+    /// The running connection's local HTTP proxy, for downloads that should
+    /// also try the tunnel (system-proxy mode; in TUN mode everything goes
+    /// through it anyway).
+    pub async fn local_proxies(&self) -> Vec<String> {
+        match &*self.state.lock().await {
+            TunnelState::On { http_port, .. } if *http_port > 0 => vec![format!("http://127.0.0.1:{http_port}")],
+            _ => Vec::new(),
+        }
+    }
+
     /// The real network card tests must leave through while our own Windows
     /// TUN holds the default route; elsewhere sing-box already lets the
     /// core's own traffic around the TUN.

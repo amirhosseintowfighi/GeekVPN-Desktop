@@ -10,7 +10,7 @@ import { errorText, qrCode, qrSave } from "../lib/auth";
 import { qrFromImage } from "../lib/importLink";
 import { faDigits } from "../lib/fa";
 import { daysLeft } from "../lib/format";
-import type { Source } from "../lib/servers";
+import { metaLines, type Source } from "../lib/servers";
 import { useTunnel } from "../lib/TunnelContext";
 
 const STATE_FA: Record<string, [string, "ok" | "warn" | "bad"]> = {
@@ -315,7 +315,7 @@ export function Services() {
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <span className="truncate text-[15px] font-bold">{s.name}</span>
                   <span className="text-xs text-ink-2">
-                    {faDigits(s.links.length)} سرور{s.kind === "link" ? " · با هر بروزرسانی تازه می‌شود" : ""}
+                    {faDigits(s.links.length)} سرور{s.kind === "link" ? ["با هر بروزرسانی تازه می‌شود", ...metaLines(s.meta)].map((x) => ` · ${x}`).join("") : ""}
                   </span>
                 </span>
                 <button
