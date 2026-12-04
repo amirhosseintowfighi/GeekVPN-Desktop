@@ -10,7 +10,7 @@ import { errorText, qrCode, qrSave } from "../lib/auth";
 import { qrFromImage } from "../lib/importLink";
 import { faDigits } from "../lib/fa";
 import { daysLeft } from "../lib/format";
-import type { Source } from "../lib/servers";
+import { metaLines, type Source } from "../lib/servers";
 import { useTunnel } from "../lib/TunnelContext";
 
 const STATE_FA: Record<string, [string, "ok" | "warn" | "bad"]> = {
@@ -230,8 +230,8 @@ export function Services() {
   const fromImage = async (blob: Blob) => {
     setQrNote(null);
     try {
-      // A WireGuard .conf chosen as a file is the config itself.
-      const isConf = blob instanceof File && /\.conf$/i.test(blob.name);
+      // A config file (WireGuard .conf, Clash/Mihomo .yaml, sing-box .json) is the config itself.
+      const isConf = blob instanceof File && /\.(conf|ya?ml|json|txt)$/i.test(blob.name);
       const found = isConf ? (await blob.text()).trim() : await qrFromImage(blob);
       if (!found) return setQrNote("در این تصویر QR پیدا نشد. عکس واضح‌تر یا اسکرین‌شات خود QR را امتحان کن.");
       setText(found);
@@ -315,7 +315,7 @@ export function Services() {
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <span className="truncate text-[15px] font-bold">{s.name}</span>
                   <span className="text-xs text-ink-2">
-                    {faDigits(s.links.length)} سرور{s.kind === "link" ? " · با هر بروزرسانی تازه می‌شود" : ""}
+                    {faDigits(s.links.length)} سرور{s.kind === "link" ? ["با هر بروزرسانی تازه می‌شود", ...metaLines(s.meta)].map((x) => ` · ${x}`).join("") : ""}
                   </span>
                 </span>
                 <button
@@ -338,7 +338,7 @@ export function Services() {
               dir="ltr"
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder="https://… یا vless:// vmess:// trojan:// ss:// wireguard://"
+              placeholder="https://… یا vless:// vmess:// trojan:// ss:// hy2:// wireguard://"
               className="h-11 min-w-0 flex-1 rounded-full border border-white/25 bg-white/7 px-4 font-num text-xs text-white outline-none placeholder:text-white/60 focus:border-white/60"
             />
             <Button type="submit" kind="soft" icon="plus" height={44} disabled={busy || !text.trim()}>
@@ -349,7 +349,7 @@ export function Services() {
               از QR یا فایل
               <input
                 type="file"
-                accept="image/*,.conf"
+                accept="image/*,.conf,.yaml,.yml,.json,.txt"
                 className="sr-only"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
@@ -361,7 +361,7 @@ export function Services() {
           </form>
           {qrNote && <span role="alert" className="pt-1 text-[12px] text-bad">{qrNote}</span>}
           <span className="pt-1 text-[11px] leading-[1.8] text-ink-2">
-            لینک اشتراک یا کانفیگ کپی‌شده را بچسبان. عکس QR یا فایل WireGuard (‎.conf) را هم می‌توانی انتخاب کنی، یا اسکرین‌شات QR را با <span dir="ltr" className="font-num">Ctrl+V</span> در همین صفحه بچسبانی.
+            لینک اشتراک یا کانفیگ کپی‌شده را بچسبان. عکس QR، فایل WireGuard (‎.conf) یا کانفیگ Clash/sing-box (‎.yaml، ‎.json) را هم می‌توانی انتخاب کنی، یا اسکرین‌شات QR را با <span dir="ltr" className="font-num">Ctrl+V</span> در همین صفحه بچسبانی.
           </span>
         </div>
       </div>

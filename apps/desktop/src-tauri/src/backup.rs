@@ -219,7 +219,7 @@ mod tests {
 
     fn sample() -> Persisted {
         let mut d = Persisted::default();
-        d.sources.push(Source { id: "m1".into(), name: "دستی".into(), kind: SourceKind::Manual, url: None, links: vec!["vless://a@b:443#x".into()], updated_at: None });
+        d.sources.push(Source { id: "m1".into(), name: "دستی".into(), kind: SourceKind::Manual, url: None, links: vec!["vless://a@b:443#x".into()], updated_at: None, meta: None });
         d.sources.push(Source {
             id: "acc".into(),
             name: "سرویس".into(),
@@ -227,6 +227,7 @@ mod tests {
             url: Some("https://sub/acc".into()),
             links: vec![],
             updated_at: None,
+            meta: None,
         });
         d.route = Route::Direct;
         d.lock.pin_hash = Some("secret-hash".into());

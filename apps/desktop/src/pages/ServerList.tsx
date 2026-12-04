@@ -6,7 +6,7 @@ import { Card, CardTitle, PageHeader } from "../design-system/layout";
 import { faDigits } from "../lib/fa";
 import { countryCode, flagOf, plainName } from "../lib/format";
 import { inTauri } from "../lib/platform";
-import { scanner, type Failover, type ScanView, type ServerView, type Source } from "../lib/servers";
+import { metaLines, scanner, type Failover, type ScanView, type ServerView, type Source } from "../lib/servers";
 import { useTunnel } from "../lib/TunnelContext";
 
 /** The sources that have servers, the one in use, and its servers. */
@@ -19,18 +19,21 @@ export function useActiveSource() {
   const real = all.filter((s) => !s.info);
   const servers = real.length ? real : all;
   const infos = real.length ? all.filter((s) => s.info) : [];
-  return { sources, active, servers, infos };
+  // A link's panel headers say the same, when its list has no such lines.
+  const lines = infos.length || active?.kind !== "link" ? [] : metaLines(active.meta);
+  return { sources, active, servers, infos, lines };
 }
 
 /** «📊 24GB / 200GB · ⏳ ۲۸ روز»: what the subscription says about itself. */
 export function SourceInfo() {
-  const { infos } = useActiveSource();
-  if (!infos.length) return null;
+  const { infos, lines } = useActiveSource();
+  const pills = infos.length ? infos.map((i) => ({ key: i.id, text: i.name.trim() })) : lines.map((l) => ({ key: l, text: l }));
+  if (!pills.length) return null;
   return (
     <div className="flex flex-wrap gap-1.5" aria-label="وضعیت اشتراک">
-      {infos.map((i) => (
-        <span key={i.id} dir="auto" className="inline-flex h-7 max-w-full items-center truncate rounded-full border border-white/20 bg-white/6 px-2.5 text-[11px] font-bold text-ink-2">
-          {i.name.trim()}
+      {pills.map((p) => (
+        <span key={p.key} dir="auto" className="inline-flex h-7 max-w-full items-center truncate rounded-full border border-white/20 bg-white/6 px-2.5 text-[11px] font-bold text-ink-2">
+          {p.text}
         </span>
       ))}
     </div>

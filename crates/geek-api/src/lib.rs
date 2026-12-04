@@ -10,9 +10,11 @@ mod error;
 mod login;
 mod miniapp;
 mod session;
+mod submeta;
 mod types;
 
 pub use client::ApiClient;
+pub use submeta::SubMeta;
 pub use error::ApiError;
 pub use login::{telegram_app_link, wait_for_approval, LinkOutcome};
 pub use miniapp::{

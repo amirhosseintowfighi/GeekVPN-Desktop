@@ -14,6 +14,7 @@ fn spec() -> TunSpec {
         bypass: vec![],
         dns: String::new(),
         block_ipv6: false,
+        sites: Default::default(),
     }
 }
 

@@ -202,6 +202,17 @@ impl ApiClient {
     /// public by URL (the token is in it), so no Bearer goes along.
     /// Only https:// is allowed and the body is capped at 2 MiB.
     pub async fn fetch_subscription(&self, url: &str) -> Result<String, ApiError> {
+        self.fetch_subscription_meta(url, &[]).await.map(|(body, _)| body)
+    }
+
+    /// A subscription's body and what its headers say about it.
+    ///
+    /// Every route is tried at once and the first answer wins: the normal
+    /// route (the system's proxy settings, so through the tunnel while it
+    /// is on), straight out ignoring any proxy, and each of `via` (local
+    /// proxy URLs such as the running connection's). A provider blocked on
+    /// this network and a dead tunnel then cost nothing extra.
+    pub async fn fetch_subscription_meta(&self, url: &str, via: &[String]) -> Result<(String, crate::SubMeta), ApiError> {
         let parsed = Url::parse(url).map_err(|e| ApiError::Decode(format!("bad url: {e}")))?;
         // Plain http is allowed: many panels hand out http subscription links
         // and the Android app takes them. The content is configs, not secrets
@@ -209,27 +220,20 @@ impl ApiClient {
         if !matches!(parsed.scheme(), "https" | "http") {
             return Err(ApiError::Decode("subscription url must be http(s)://".into()));
         }
-        const MAX: usize = 2 * 1024 * 1024;
-        let mut resp = self.http.get(url).timeout(REQUEST_TIMEOUT).send().await?;
-        if !resp.status().is_success() {
-            return Err(ApiError::Http {
-                status: resp.status().as_u16(),
-                title: "subscription".into(),
-                message_fa: None,
-            });
+        let mut clients = vec![self.http.clone()];
+        if let Ok(c) = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(10)).build() {
+            clients.push(c);
         }
-        if resp.content_length().is_some_and(|len| len > MAX as u64) {
-            return Err(ApiError::Decode("subscription too large".into()));
-        }
-        // Read in chunks so a server that sends no length can't fill memory.
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| ApiError::Decode(e.to_string()))? {
-            if bytes.len() + chunk.len() > MAX {
-                return Err(ApiError::Decode("subscription too large".into()));
+        for p in via {
+            if let Some(c) = reqwest::Proxy::all(p).ok().and_then(|p| reqwest::Client::builder().proxy(p).connect_timeout(Duration::from_secs(10)).build().ok()) {
+                clients.push(c);
             }
-            bytes.extend_from_slice(&chunk);
         }
-        String::from_utf8(bytes).map_err(|e| ApiError::Decode(e.to_string()))
+        let tries = clients.into_iter().map(|c| Box::pin(fetch_one(c, url.to_string())));
+        match futures_util::future::select_ok(tries).await {
+            Ok((r, _)) => Ok(r),
+            Err(e) => Err(e),
+        }
     }
 
     /// Any Mini App route (`/api/miniapp/...`) over the app's Bearer token.
@@ -296,4 +300,37 @@ async fn send<T: DeserializeOwned>(req: RequestBuilder, auth: Auth) -> Result<T,
         title: problem.title,
         message_fa: problem.message_fa,
     })
+}
+
+/// One route of `fetch_subscription_meta`.
+async fn fetch_one(client: reqwest::Client, url: String) -> Result<(String, crate::SubMeta), ApiError> {
+    const MAX: usize = 2 * 1024 * 1024;
+    let mut resp = client.get(&url).timeout(REQUEST_TIMEOUT).send().await?;
+    if !resp.status().is_success() {
+        return Err(ApiError::Http {
+            status: resp.status().as_u16(),
+            title: "subscription".into(),
+            message_fa: None,
+        });
+    }
+    if resp.content_length().is_some_and(|len| len > MAX as u64) {
+        return Err(ApiError::Decode("subscription too large".into()));
+    }
+    let meta = crate::SubMeta::from_headers(resp.headers().iter().filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?))));
+    // Read in chunks so a server that sends no length can't fill memory.
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| ApiError::Decode(e.to_string()))? {
+        if bytes.len() + chunk.len() > MAX {
+            return Err(ApiError::Decode("subscription too large".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(bytes).map_err(|e| ApiError::Decode(e.to_string()))?;
+    // A filtered network answers some routes with its own block page (an
+    // iframe, status 200). That must not win the race over a real answer.
+    let head: String = body.trim_start().chars().take(512).collect::<String>().to_ascii_lowercase();
+    if head.starts_with("<!doctype") || head.starts_with("<html") || head.contains("<iframe") {
+        return Err(ApiError::Decode("not a subscription (a web page came back)".into()));
+    }
+    Ok((body, meta))
 }

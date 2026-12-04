@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { faDigits } from "./fa";
 import { ago, bytes, countryCode, daysLeft, elapsed, plainName, speed } from "./format";
-import { NAV, shortcutTarget } from "./nav";
+import { NAV, shortcutAction, shortcutTarget } from "./nav";
 
 const key = (code: string, mods: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {}) => ({
   code,
@@ -16,6 +16,15 @@ describe("faDigits", () => {
   it("turns digits and the decimal point Persian", () => {
     expect(faDigits("12.4")).toBe("۱۲٫۴");
     expect(faDigits(1011788123)).toBe("۱۰۱۱۷۸۸۱۲۳");
+  });
+});
+
+describe("shortcutAction", () => {
+  it("maps Ctrl+T to a test and Ctrl+U to an update", () => {
+    expect(shortcutAction(key("KeyT", { ctrlKey: true }), false)).toBe("test");
+    expect(shortcutAction(key("KeyU", { metaKey: true }), true)).toBe("refresh");
+    expect(shortcutAction(key("KeyT", { ctrlKey: true, shiftKey: true }), false)).toBeNull();
+    expect(shortcutAction(key("KeyT"), false)).toBeNull();
   });
 });
 
@@ -194,6 +203,48 @@ describe("customVolume", () => {
 
   it("carries the monthly volume into every month of the term", () => {
     expect(termGib(35, 90)).toBe(105);
+  });
+});
+
+import { withDelay, type ServerView } from "./servers";
+
+describe("withDelay", () => {
+  const s = (id: string, delayMs: number | null, favorite = false) => ({ id, delayMs, favorite }) as ServerView;
+  const ids = (l: ServerView[]) => l.map((x) => x.id).join(",");
+
+  it("re-ranks as results land when sorting by ping", () => {
+    const list = [s("a", null), s("b", null), s("c", null)];
+    let l = withDelay(list, "c", 120, true);
+    expect(ids(l)).toBe("c,a,b");
+    l = withDelay(l, "a", 300, true);
+    expect(ids(l)).toBe("c,a,b");
+    l = withDelay(l, "b", 50, true);
+    expect(ids(l)).toBe("b,c,a");
+  });
+
+  it("keeps starred servers on top and failures last", () => {
+    const l = withDelay([s("a", 80), s("b", null, true), s("c", 40)], "c", -1, true);
+    expect(ids(l)).toBe("b,a,c");
+  });
+
+  it("only updates the number in subscription order", () => {
+    const l = withDelay([s("a", null), s("b", null)], "b", 10, false);
+    expect(ids(l)).toBe("a,b");
+    expect(l[1]?.delayMs).toBe(10);
+  });
+});
+
+import { metaLines } from "./servers";
+
+describe("metaLines", () => {
+  const G = 1024 ** 3;
+  it("says traffic and days left", () => {
+    expect(metaLines({ upload: 0.5 * G, download: 24 * G, total: 200 * G, expire: 10 * 86400 }, 0)).toEqual(["۲۴٫۵ از ۲۰۰ گیگ", "۱۰ روز مانده"]);
+  });
+  it("handles unlimited, expired and nothing", () => {
+    expect(metaLines({ download: 3 * G, expire: 5 }, 100)).toEqual(["۳ گیگ مصرف · بدون محدودیت حجم", "منقضی شده"]);
+    expect(metaLines(null)).toEqual([]);
+    expect(metaLines({ title: "x" })).toEqual([]);
   });
 });
 

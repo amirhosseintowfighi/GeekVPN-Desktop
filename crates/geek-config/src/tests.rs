@@ -73,7 +73,7 @@ fn shadowsocks_both_formats() {
 
 #[test]
 fn rejects_what_it_cannot_run() {
-    assert_eq!(Server::parse("hysteria2://x@h:1"), Err(LinkError::Unsupported));
+    assert_eq!(Server::parse("tuic://x@h:1"), Err(LinkError::Unsupported));
     assert!(Server::parse("vless://@h:443").is_err());
     assert!(Server::parse("vmess://not-base64!").is_err());
 }
@@ -87,7 +87,7 @@ fn ids_are_stable_and_distinct() {
 
 #[test]
 fn subscription_bodies_plain_or_base64_skip_unknown_lines() {
-    let lines = format!("{VLESS_WS_TLS}\nhysteria2://x@h:1\ntrojan://secret@t.example.com:443#t\n");
+    let lines = format!("{VLESS_WS_TLS}\ntuic://x@h:1\ntrojan://secret@t.example.com:443#t\n");
     assert_eq!(parse_subscription(&lines).len(), 2);
     let wrapped = STANDARD.encode(&lines);
     // Some panels wrap base64 at 76 columns.
@@ -143,6 +143,7 @@ fn tun_spec(route: Route, apps: AppRouting) -> TunSpec {
         bypass: vec![],
         dns: String::new(),
         block_ipv6: false,
+        sites: Default::default(),
     }
 }
 
@@ -278,4 +279,179 @@ fn windows_tun_routes_in_the_core_when_the_card_is_known() {
     let plain = windows_tun_config(&s, None, &up, Route::Smart, &rules, None);
     assert!(plain["outbounds"].as_array().unwrap().iter().all(|o| o["tag"] != "direct"));
     assert_eq!(plain["routing"]["rules"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn hysteria2_links() {
+    let s = Server::parse("hysteria2://p%40ss@hy.example.com:8443/?sni=cdn.example.com&obfs=salamander&obfs-password=mask&pinSHA256=AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89#HY").unwrap();
+    assert_eq!(s.protocol, Protocol::Hysteria2);
+    assert_eq!((s.address.as_str(), s.port, s.name.as_str()), ("hy.example.com", 8443, "HY"));
+    let o = s.outbound("proxy", None);
+    assert_eq!(o["protocol"], "hysteria");
+    assert_eq!(o["settings"]["version"], 2);
+    assert_eq!(o["streamSettings"]["network"], "hysteria");
+    assert_eq!(o["streamSettings"]["hysteriaSettings"]["auth"], "p@ss");
+    assert_eq!(o["streamSettings"]["tlsSettings"]["serverName"], "cdn.example.com");
+    assert_eq!(o["streamSettings"]["tlsSettings"]["alpn"][0], "h3");
+    assert_eq!(o["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"], "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
+    assert_eq!(o["streamSettings"]["finalmask"]["udp"][0]["type"], "salamander");
+    assert_eq!(o["streamSettings"]["finalmask"]["udp"][0]["settings"]["password"], "mask");
+
+    // hy2://, user:pass auth, port hopping.
+    let h = Server::parse("hy2://user:pw@1.2.3.4:443,20000-30000?insecure=1#x").unwrap();
+    assert_eq!((h.port, h.sni.as_str()), (443, "1.2.3.4"));
+    let o = h.outbound("proxy", None);
+    assert_eq!(o["streamSettings"]["hysteriaSettings"]["auth"], "user:pw");
+    assert!(o["streamSettings"].get("finalmask").is_none());
+    assert!(o["streamSettings"]["tlsSettings"].get("allowInsecure").is_none());
+}
+
+#[test]
+fn tls_never_writes_allow_insecure_but_passes_pins() {
+    let s = Server::parse("vless://id@example.com:443?security=tls&sni=a.com&allowInsecure=1&vcn=b.com&ech=AEX%2B#n").unwrap();
+    let t = &s.outbound("proxy", None)["streamSettings"]["tlsSettings"];
+    assert!(t.get("allowInsecure").is_none(), "Xray 26 refuses the whole config with it");
+    assert_eq!(t["verifyPeerCertByName"], "b.com");
+    assert_eq!(t["echConfigList"], "AEX+");
+}
+
+#[test]
+fn hysteria_gets_no_fragment_or_mux() {
+    let s = Server::parse("hysteria2://pw@h.example.com:443#x").unwrap();
+    let mut c = crate::delay_config(&s, None);
+    crate::Tuning { fragment: true, mux: true, ..crate::Tuning::default() }.apply(&mut c);
+    assert!(c["outbounds"][0].get("mux").is_none());
+    assert!(c["outbounds"][0]["streamSettings"].get("sockopt").is_none());
+}
+
+
+/// The server's outbound mentions every one of `parts`.
+fn has(s: &Server, parts: &[&str]) {
+    let o = s.outbound("proxy", None).to_string();
+    for p in parts {
+        assert!(o.contains(p), "{p} missing from {o}");
+    }
+}
+
+#[test]
+fn clash_yaml_config_imports_as_links() {
+    let yaml = r#"
+port: 7890
+mode: rule
+proxies:
+  - name: "DE reality"
+    type: vless
+    server: de.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    network: tcp
+    tls: true
+    flow: xtls-rprx-vision
+    servername: www.microsoft.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: PBKEY
+      short-id: ab12
+  - name: ws vmess
+    type: vmess
+    server: 1.2.3.4
+    port: 8080
+    uuid: 11111111-2222-3333-4444-555555555555
+    alterId: 0
+    cipher: auto
+    network: ws
+    ws-opts:
+      path: /ray
+      headers:
+        Host: cdn.example.com
+  - {name: tro, type: trojan, server: t.example.com, port: 443, password: "p@ss", sni: t.example.com, network: grpc, grpc-opts: {grpc-service-name: gun}}
+  - {name: shadow, type: ss, server: s.example.com, port: 8388, cipher: chacha20-ietf-poly1305, password: secret}
+  - {name: hy, type: hysteria2, server: h.example.com, port: 8443, password: pw, obfs: salamander, obfs-password: ob}
+  - {name: wg, type: wireguard, server: w.example.com, port: 51820, private-key: PRIV, public-key: PUB, ip: 10.0.0.2/32, mtu: 1280}
+  - {name: unsupported, type: tuic, server: x.example.com, port: 1, uuid: u}
+  - {name: h2, type: vless, server: x.example.com, port: 443, uuid: u, network: h2}
+proxy-groups: []
+"#;
+    let servers = parse_subscription(yaml);
+    let names: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["DE reality", "ws vmess", "tro", "shadow", "hy", "wg"]);
+    let r = &servers[0];
+    assert_eq!((r.security.as_str(), r.sni.as_str()), ("reality", "www.microsoft.com"));
+    has(r, &["PBKEY", "ab12", "xtls-rprx-vision", "chrome"]);
+    let v = &servers[1];
+    assert_eq!((v.protocol, v.network.as_str(), v.path.as_str(), v.host.as_str()), (Protocol::Vmess, "ws", "/ray", "cdn.example.com"));
+    has(&servers[2], &["p@ss", "gun"]);
+    assert_eq!(servers[3].protocol, Protocol::Shadowsocks);
+    has(&servers[4], &["salamander", "\"ob\""]);
+    assert_eq!(servers[5].protocol, Protocol::WireGuard);
+    has(&servers[5], &["1280", "PUB"]);
+    // Every link reads back to the same server, and builds a config.
+    for s in &servers {
+        assert_eq!(Server::parse(&s.link).unwrap().address, s.address);
+        s.outbound("proxy", None);
+    }
+}
+
+#[test]
+fn singbox_json_config_imports_as_links() {
+    let json = r#"{
+      "log": {"level": "warn"},
+      "outbounds": [
+        {"type": "vless", "tag": "sb-vless", "server": "v.example.com", "server_port": 443,
+         "uuid": "11111111-2222-3333-4444-555555555555",
+         "tls": {"enabled": true, "server_name": "v.example.com", "utls": {"enabled": true, "fingerprint": "firefox"}},
+         "transport": {"type": "ws", "path": "/w", "headers": {"Host": "v.example.com"}}},
+        {"type": "shadowsocks", "tag": "sb-ss", "server": "2001:db8::1", "server_port": 8388, "method": "aes-128-gcm", "password": "x"},
+        {"type": "hysteria2", "tag": "sb-hy", "server": "h.example.com", "server_port": 443, "password": "pw",
+         "obfs": {"type": "salamander", "password": "o"}, "tls": {"enabled": true, "server_name": "h.example.com"}},
+        {"type": "direct", "tag": "direct"},
+        {"type": "selector", "tag": "select", "outbounds": ["sb-vless"]}
+      ],
+      "endpoints": [
+        {"type": "wireguard", "tag": "sb-wg", "address": ["10.0.0.2/32"], "private_key": "PRIV",
+         "peers": [{"address": "w.example.com", "port": 51820, "public_key": "PUB", "reserved": [1, 2, 3]}]}
+      ]
+    }"#;
+    let servers = parse_subscription(json);
+    let names: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["sb-vless", "sb-ss", "sb-hy", "sb-wg"]);
+    assert_eq!(servers[0].path, "/w");
+    has(&servers[0], &["firefox"]);
+    assert_eq!(servers[1].address, "2001:db8::1");
+    has(&servers[2], &["salamander", "\"o\""]);
+    assert_eq!(servers[3].address, "w.example.com");
+    has(&servers[3], &["[1,2,3]", "PRIV"]);
+}
+
+#[test]
+fn plain_text_is_not_taken_for_a_config() {
+    assert!(parse_subscription("hello world").is_empty());
+    assert!(parse_subscription("{\"not\": \"a config\"}").is_empty());
+}
+
+#[test]
+fn geosite_rules_reach_both_engines() {
+    use std::collections::BTreeMap;
+    let rule = CustomRule { value: "geosite:category-ads-all".into(), action: RuleAction::Block };
+    assert_eq!(parse_rule(" GeoSite:Category-Ads-All "), Ok(RuleTarget::Geosite("category-ads-all".into())));
+    assert!(parse_rule("geosite:bad name").is_err());
+    let x = crate::rules::xray_rules(std::slice::from_ref(&rule));
+    assert_eq!(x[0]["domain"][0], "geosite:category-ads-all");
+    assert_eq!(x[0]["outboundTag"], "block");
+    // sing-box: the list's own entries; a list the file lacks is skipped.
+    let mut sites = BTreeMap::new();
+    sites.insert("category-ads-all".to_string(), RuleLists { domain_suffix: vec!["doubleclick.net".into()], ..Default::default() });
+    let (route, dns) = crate::rules::singbox_rules(std::slice::from_ref(&rule), &sites);
+    assert_eq!(route[0]["domain_suffix"][0], "doubleclick.net");
+    assert_eq!(route[0]["action"], "reject");
+    assert_eq!(dns[0]["rcode"], "NXDOMAIN");
+    assert!(crate::rules::singbox_rules(&[rule], &BTreeMap::new()).0.is_empty());
+}
+
+#[test]
+fn ads_list_is_in_the_shipped_geo_file() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/desktop/src-tauri/resources/geo/geosite.dat");
+    let Ok(file) = std::fs::read(path) else { return };
+    let ads = crate::site_rules(&file, "category-ads-all").unwrap();
+    assert!(ads.domain_suffix.len() + ads.domain.len() > 100);
 }
