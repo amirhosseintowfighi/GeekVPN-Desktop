@@ -1,8 +1,10 @@
 mod auth;
 mod backup;
+mod cap;
 mod deeplink;
 mod desktop;
 mod diagnose;
+mod history;
 mod lan;
 mod leak;
 mod lock;
@@ -140,7 +142,7 @@ pub fn run() {
 
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data)?;
-            let tunnel = Arc::new(tunnel::Tunnel::new(core_binary()?, geo_dir(app)?, data.join("proxy-snapshot.json"), data.join("usage.json")));
+            let tunnel = Arc::new(tunnel::Tunnel::new(core_binary()?, geo_dir(app)?, data.join("proxy-snapshot.json"), data.join("usage.json"), data.join("history.json")));
             // A previous run that died connected left the system proxy on.
             tunnel.recover();
             // The engine (and the geo files it loads) start now, not on the
@@ -172,6 +174,7 @@ pub fn run() {
             servers::watch_links(app.handle().clone());
             app.manage(timer::TimerState::default());
             timer::watch(app.handle().clone());
+            cap::watch(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -225,6 +228,10 @@ pub fn run() {
             tools::exit_ip,
             tools::core_log,
             usage::usage_local,
+            cap::cap_view,
+            cap::cap_set,
+            history::history_list,
+            history::history_clear,
             shop::shop_load,
             shop::shop_quote,
             shop::shop_coupon,

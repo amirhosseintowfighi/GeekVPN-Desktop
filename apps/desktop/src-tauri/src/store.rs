@@ -118,6 +118,10 @@ pub struct Persisted {
     pub lan_share: geek_config::LanShare,
     /// «قفل برنامه».
     pub lock: crate::lock::AppLock,
+    /// «سقف مصرف».
+    pub data_cap: crate::cap::DataCap,
+    /// Which of its notifications the cap's current period already had.
+    pub cap_marks: crate::cap::CapMarks,
 }
 
 /// Results per (domain, network), overrides per (server, network), and
@@ -202,6 +206,8 @@ impl Default for Persisted {
             networks: crate::networks::NetRules::default(),
             lan_share: geek_config::LanShare::default(),
             lock: crate::lock::AppLock::default(),
+            data_cap: crate::cap::DataCap::default(),
+            cap_marks: crate::cap::CapMarks::default(),
         }
     }
 }
@@ -455,6 +461,7 @@ mod wire {
             server_name: "n".into(),
             since_ms: 1,
             mode: super::Mode::Tun,
+            route: geek_config::Route::Global,
             http_port: 2,
             socks_port: 3,
             delay_ms: 4,
@@ -466,6 +473,7 @@ mod wire {
         assert_eq!(on["sinceMs"], 1);
         assert_eq!(on["httpPort"], 2);
         assert_eq!(on["mode"], "tun");
+        assert_eq!(on["route"], "global");
         assert_eq!(on["killSwitch"], true);
         let acc = serde_json::to_value(SourceKind::Account {
             subscription_id: "x".into(),

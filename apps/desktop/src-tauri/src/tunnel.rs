@@ -22,6 +22,7 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Mutex, OnceCell};
 
+use crate::history::End;
 use crate::store::Mode;
 
 pub const STATE_EVENT: &str = "tunnel://state";
@@ -154,6 +155,9 @@ pub enum TunnelState {
         server_name: String,
         since_ms: u64,
         mode: Mode,
+        /// The route the connection runs with (the tray and the panel change
+        /// it in place).
+        route: Route,
         /// The local proxy ports (system-proxy mode; 0 in TUN mode).
         http_port: u16,
         socks_port: u16,
@@ -186,6 +190,9 @@ pub enum Stage {
 /// never notice.
 #[derive(Clone)]
 struct Live {
+    /// The server in use and the clean address it runs over.
+    server: Server,
+    over: Option<String>,
     mode: Mode,
     route: Route,
     rules: Vec<CustomRule>,
@@ -227,10 +234,14 @@ pub struct Tunnel {
     pub usage: crate::usage::Usage,
     /// The last failure and when (ms), for «گزارش مشکل».
     pub last_failure: std::sync::Mutex<Option<(String, u64)>>,
+    /// «تاریخچه‌ی اتصال».
+    pub history: crate::history::History,
+    /// Why the next `Off` happens; back to «دستی» once booked.
+    end: std::sync::Mutex<End>,
 }
 
 impl Tunnel {
-    pub fn new(binary: PathBuf, geo: PathBuf, snapshot_file: PathBuf, usage_file: PathBuf) -> Self {
+    pub fn new(binary: PathBuf, geo: PathBuf, snapshot_file: PathBuf, usage_file: PathBuf, history_file: PathBuf) -> Self {
         Self {
             binary,
             geo,
@@ -245,6 +256,8 @@ impl Tunnel {
             live: Mutex::new(None),
             usage: crate::usage::Usage::load(usage_file),
             last_failure: std::sync::Mutex::new(None),
+            history: crate::history::History::load(history_file),
+            end: std::sync::Mutex::new(End::Manual),
         }
     }
 
@@ -290,10 +303,29 @@ impl Tunnel {
             *self.totals.lock().unwrap() = (0, 0);
         }
         crate::desktop::on_state(app, &before, &s, totals);
+        self.book(Some(app), &before, &s, totals);
         let _ = app.emit(STATE_EVENT, s);
     }
 
-    async fn fail(&self, app: &AppHandle, message: String, blocking: bool) -> String {
+    /// A connection ended (to Off, a failure, a new connect, or quitting):
+    /// booked in «تاریخچه‌ی اتصال».
+    fn book(&self, app: Option<&AppHandle>, before: &TunnelState, now: &TunnelState, totals: (i64, i64)) {
+        let TunnelState::On { server_name, since_ms, mode, route, .. } = before else { return };
+        if matches!(now, TunnelState::On { .. }) {
+            return;
+        }
+        let why = std::mem::take(&mut *self.end.lock().unwrap_or_else(|e| e.into_inner()));
+        let (end, message) = match now {
+            TunnelState::Failed { message, .. } => (End::Failed, Some(message.clone())),
+            _ => (why, None),
+        };
+        self.history.push(
+            app,
+            crate::history::Entry { server_name: server_name.clone(), started_ms: *since_ms, ended_ms: now_ms(), up: totals.0, down: totals.1, mode: *mode, route: *route, end, message },
+        );
+    }
+
+    pub(crate) async fn fail(&self, app: &AppHandle, message: String, blocking: bool) -> String {
         *self.last_failure.lock().unwrap() = Some((message.clone(), now_ms()));
         self.set(app, TunnelState::Failed { message: message.clone(), blocking }).await;
         message
@@ -448,7 +480,7 @@ impl Tunnel {
             }
         };
         let since_ms = now_ms();
-        *self.live.lock().await = Some(Live { mode: opts.mode, route: opts.route, rules: opts.rules.clone(), tuning: opts.tuning.clone(), ports, upstream, config: config.clone(), iface, lan });
+        *self.live.lock().await = Some(Live { server: server.clone(), over: over.map(str::to_string), mode: opts.mode, route: opts.route, rules: opts.rules.clone(), tuning: opts.tuning.clone(), ports, upstream, config: config.clone(), iface, lan });
         let port = |name: &str| config["inbounds"].as_array().into_iter().flatten().find(|i| i["tag"] == name).and_then(|i| i["port"].as_u64());
         self.set(
             app,
@@ -457,6 +489,7 @@ impl Tunnel {
                 server_name: server.name.clone(),
                 since_ms,
                 mode: opts.mode,
+                route: opts.route,
                 http_port: if helper.is_none() { port("http").unwrap_or(0) as u16 } else { 0 },
                 socks_port: if helper.is_none() { port("socks").unwrap_or(0) as u16 } else { 0 },
                 delay_ms: delay,
@@ -737,6 +770,15 @@ impl Tunnel {
     }
 
     pub async fn disconnect(&self, app: &AppHandle) {
+        self.disconnect_for(app, End::Manual).await;
+    }
+
+    /// The same, booked in «تاریخچه‌ی اتصال» with `why`.
+    pub async fn disconnect_for(&self, app: &AppHandle, why: End) {
+        // Only a running connection has an end to book.
+        if matches!(*self.state.lock().await, TunnelState::On { .. }) {
+            *self.end.lock().unwrap_or_else(|e| e.into_inner()) = why;
+        }
         let was_live = self.live.lock().await.take().is_some();
         self.release_system_proxy().await;
         self.stop_tun(false).await;
@@ -762,6 +804,10 @@ impl Tunnel {
         self.usage.begin();
         tauri::async_runtime::spawn(async move {
             let mut last: Option<(Instant, i64, i64)> = None;
+            // The engine restarts for a failover or a route change and its
+            // counters start over: what they had counted is carried here,
+            // so the connection's totals keep growing.
+            let (mut carried, mut raw) = ((0i64, 0i64), (0i64, 0i64));
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
                 let helper_event = async {
@@ -825,9 +871,14 @@ impl Tunnel {
                             return;
                         }
                         let Ok(t) = core.call("core.traffic", json!({}), Duration::from_secs(3)).await else { continue };
-                        let (up, down) = (t["up"].as_i64().unwrap_or(0), t["down"].as_i64().unwrap_or(0));
+                        let (up_raw, down_raw) = (t["up"].as_i64().unwrap_or(0), t["down"].as_i64().unwrap_or(0));
+                        self.usage.sample(up_raw + down_raw);
+                        if up_raw < raw.0 || down_raw < raw.1 {
+                            carried = (carried.0 + raw.0, carried.1 + raw.1);
+                        }
+                        raw = (up_raw, down_raw);
+                        let (up, down) = (carried.0 + up_raw, carried.1 + down_raw);
                         *self.totals.lock().unwrap() = (up, down);
-                        self.usage.sample(up + down);
                         let now = Instant::now();
                         if let Some((at, up0, down0)) = last {
                             let secs = now.duration_since(at).as_secs_f64().max(0.001);
@@ -871,13 +922,7 @@ impl Tunnel {
     pub async fn switch(&self, app: &AppHandle, server: &Server, over: Option<&str>) -> Result<i64, String> {
         let Some(live) = self.live.lock().await.clone() else { return Err("not connected".into()) };
         let core = self.core().await?;
-        let mut config = match live.mode {
-            Mode::Proxy => proxy_config(server, over, live.route, &live.rules, live.ports, &live.tuning),
-            Mode::Tun => tun_core_config(server, over, &live.upstream, live.route, &live.rules, &live.tuning, live.iface.as_deref()),
-        };
-        if let Some(l) = &live.lan {
-            l.apply(&mut config);
-        }
+        let config = live.config_for(server, over, live.route);
         if live.mode == Mode::Tun {
             // The TUN's routes catch everything but the first server's
             // addresses: the new one's must go around it too, or the core's
@@ -898,7 +943,7 @@ impl Tunnel {
             let _ = core.call("core.start", json!({ "config": live.config }), Duration::from_secs(15)).await;
             return Err(core_message(&e));
         }
-        *self.live.lock().await = Some(Live { config, ..live });
+        *self.live.lock().await = Some(Live { config, server: server.clone(), over: over.map(str::to_string), ..live });
         let mut state = self.state.lock().await;
         // The connection goes on (and its timer with it); only the server
         // changes.
@@ -911,6 +956,40 @@ impl Tunnel {
             let _ = app.emit(STATE_EVENT, s);
         }
         Ok(delay)
+    }
+
+    /// «مسیر ترافیک» changed while connected: the running connection takes
+    /// the new route in place, on the same server and local ports. Nothing
+    /// to do when disconnected (the next connect reads the store).
+    pub async fn reroute(&self, app: &AppHandle, route: Route) -> Result<(), String> {
+        let Some(live) = self.live.lock().await.clone() else { return Ok(()) };
+        if live.route == route {
+            return Ok(());
+        }
+        let core = self.core().await?;
+        let config = live.config_for(&live.server, live.over.as_deref(), route);
+        if let Err(e) = core.call("core.start", json!({ "config": config }), Duration::from_secs(15)).await {
+            let _ = core.call("core.start", json!({ "config": live.config }), Duration::from_secs(15)).await;
+            return Err(core_message(&e));
+        }
+        match verify_retry(&core).await {
+            Ok(delay) => {
+                *self.live.lock().await = Some(Live { config, route, ..live });
+                let mut state = self.state.lock().await;
+                if let TunnelState::On { route: r, delay_ms, .. } = &mut *state {
+                    *r = route;
+                    *delay_ms = delay;
+                    let s = state.clone();
+                    drop(state);
+                    let _ = app.emit(STATE_EVENT, s);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = core.call("core.start", json!({ "config": live.config }), Duration::from_secs(15)).await;
+                Err(e)
+            }
+        }
     }
 
     /// While connected, once a second: a live check every 30 seconds (and 5
@@ -1038,6 +1117,8 @@ impl Tunnel {
     /// Quitting the app: leave the machine as it was (a strict kill switch
     /// excepted: holding is its whole point).
     pub async fn shutdown(&self) {
+        let running = self.state.lock().await.clone();
+        self.book(None, &running, &TunnelState::Off, *self.totals.lock().unwrap());
         self.usage.flush();
         self.release_system_proxy().await;
         self.stop_tun(true).await;
@@ -1123,6 +1204,20 @@ async fn physical_interface() -> Option<String> {
 }
 
 /// System-proxy mode: Xray routes itself; fragment and mux on its outbound.
+impl Live {
+    /// The core's config for `server` on this connection's ports, with `route`.
+    fn config_for(&self, server: &Server, over: Option<&str>, route: Route) -> serde_json::Value {
+        let mut config = match self.mode {
+            Mode::Proxy => proxy_config(server, over, route, &self.rules, self.ports, &self.tuning),
+            Mode::Tun => tun_core_config(server, over, &self.upstream, route, &self.rules, &self.tuning, self.iface.as_deref()),
+        };
+        if let Some(l) = &self.lan {
+            l.apply(&mut config);
+        }
+        config
+    }
+}
+
 fn proxy_config(server: &Server, over: Option<&str>, route: Route, rules: &[CustomRule], ports: LocalPorts, tuning: &Tuning) -> serde_json::Value {
     let mut config = client_config(server, over, route, rules, ports);
     tuning.apply(&mut config);
