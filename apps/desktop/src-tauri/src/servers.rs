@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use geek_config::{delay_config, parse_rule, parse_subscription, AppRouting, CustomRule, FailoverThreshold, Route, Server, MAX_RULES};
+use geek_config::{parse_rule, parse_subscription, AppRouting, CustomRule, FailoverThreshold, Route, Server, MAX_RULES};
 use geek_ipc::KillSwitch;
 use serde::Serialize;
 use serde_json::json;
@@ -13,10 +13,15 @@ use tokio::sync::Mutex;
 
 use crate::auth::AuthState;
 use crate::store::{IpOverride, Mode, ServerView, Source, SourceKind, Store};
-use crate::tunnel::{probe_url, ConnectOptions, Stage, Tunnel, TunnelState};
+use crate::tunnel::{probe_url, Candidate, ConnectOptions, Stage, Tunnel, TunnelState};
 
 pub const CHANGED: &str = "servers://changed";
 pub const DELAY: &str = "servers://delay";
+/// Servers tested at once. Each is an in-process instance with no ports,
+/// so this is bounded by the network, not by the machine.
+const TEST_CONCURRENCY: usize = 32;
+/// A server that has not answered by then is blocked or too slow to use.
+const TEST_TIMEOUT_MS: u64 = 6000;
 
 pub struct ServersState {
     pub store: Mutex<Store>,
@@ -433,19 +438,23 @@ pub async fn servers_test(app: AppHandle, state: State<'_, ServersState>) -> Res
         }
     });
     // Round 0: every server on its own address.
-    let tested = |s: &Server, ip: Option<&str>| {
-        let mut c = delay_config(s, ip);
-        tuning.apply(&mut c);
-        c
-    };
+    let bind = state.tunnel.test_interface().await;
+    let tested = |s: &Server, ip: Option<&str>| crate::tunnel::probe_config(s, ip, &tuning, bind.as_deref());
     let mut items: Vec<_> = views.iter().map(|v| json!({ "id": v.server.id, "config": tested(&v.server, None) })).collect();
     for ip in &ips {
         for v in &scannable {
             items.push(json!({ "id": format!("{}@{ip}", v.server.id), "config": tested(&v.server, Some(ip)) }));
         }
     }
+    // Everything at once, up to the engine's limit: the run takes about as
+    // long as the slowest answer, not the sum of them.
+    let rounds = items.len().div_ceil(TEST_CONCURRENCY) as u64;
     let result = core
-        .call("test.delay", json!({ "items": items, "url": probe_url(), "concurrency": 8 }), Duration::from_secs(180))
+        .call(
+            "test.delay",
+            json!({ "items": items, "url": probe_url(), "concurrency": TEST_CONCURRENCY, "timeoutMs": TEST_TIMEOUT_MS }),
+            Duration::from_millis(TEST_TIMEOUT_MS * rounds + 15_000),
+        )
         .await;
     forward.abort();
     let result = result.map_err(|e| crate::tunnel::core_message(&e))?;
@@ -480,6 +489,7 @@ pub async fn servers_test(app: AppHandle, state: State<'_, ServersState>) -> Res
                 }
             }
             store.data.delays.insert(v.server.id.clone(), best.0);
+            store.data.tested_at.insert(v.server.id.clone(), now);
             let _ = app.emit(DELAY, json!({ "id": v.server.id, "ms": best.0 }));
         }
     }
@@ -524,7 +534,7 @@ pub async fn subscription_body(api: &geek_api::ApiClient, url: &str) -> Result<S
 pub async fn connect(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<ServersState>();
     let network = tauri::async_runtime::spawn_blocking(crate::scan::current_network).await.map_err(|e| e.to_string())?.key;
-    let (auto, needs_test, scan_first) = {
+    let (auto, untested, scan_first) = {
         let store = state.store.lock().await;
         let auto = store.data.auto_select;
         // Smart connect: a CDN-fronted service with no fresh clean addresses
@@ -536,26 +546,30 @@ pub async fn connect(app: &AppHandle) -> Result<(), String> {
             .collect();
         let fresh = scannable.iter().any(|v| !store.fresh_ips(v, &network, now() * 1000).is_empty());
         let scan_first = (auto && !scannable.is_empty() && !fresh).then(|| scannable[0].server.id.clone());
-        (auto, auto && (store.fastest().is_empty() || scan_first.is_some()), scan_first)
+        (auto, store.fastest().is_empty(), scan_first)
     };
-    if let Some(id) = scan_first {
+    if let Some(id) = scan_first.as_ref() {
         state.tunnel.stage(app, Stage::FindingIp).await;
-        let _ = crate::scan::run_scan(app, &id, false, 3, Some(Duration::from_secs(15))).await;
-    }
-    if needs_test {
+        let _ = crate::scan::run_scan(app, id, false, 3, Some(Duration::from_secs(15))).await;
+        // The clean addresses only count once the test has tried them.
         state.tunnel.stage(app, Stage::Testing).await;
         servers_test(app.clone(), state.clone()).await?;
     }
+    // Nothing tested yet: no full test first. The connect races the list
+    // itself and the first server to answer wins; the full test runs after,
+    // in the background, to fill in the list.
+    let test_after = auto && untested && scan_first.is_none();
     let (candidates, opts) = {
         let store = state.store.lock().await;
+        let now_ms = now() * 1000;
         let chosen = store.data.selected.as_deref().and_then(|id| store.find_view(id));
         let list: Vec<ServerView> = match (auto, chosen) {
             (false, Some(v)) => vec![v],
             (false, None) | (true, _) => {
                 let fast = store.fastest();
                 if fast.is_empty() {
-                    // Nothing answered the test: try the list as it stands,
-                    // the probe URL itself may be what is blocked.
+                    // Nothing answered a test (or none ran): race the list as
+                    // it stands; the probe URL itself may be what is blocked.
                     store.pool()
                 } else {
                     fast
@@ -566,7 +580,8 @@ pub async fn connect(app: &AppHandle) -> Result<(), String> {
             .into_iter()
             .map(|v| {
                 let over = store.address_override(&v, &network);
-                (v.server, over)
+                let fresh_ms = store.fresh(&v.server.id, now_ms);
+                Candidate { server: v.server, over, fresh_ms }
             })
             .collect::<Vec<_>>();
         let d = &store.data;
@@ -588,40 +603,65 @@ pub async fn connect(app: &AppHandle) -> Result<(), String> {
         state.store.lock().await.data.selected = Some(server_id.clone());
     }
     let _ = state.store.lock().await.save();
+    if test_after {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<ServersState>();
+            let _ = servers_test(app.clone(), state).await;
+        });
+    }
     Ok(())
 }
 
-/// The failover monitor found the running connection bad: retest, and move
-/// to the fastest server if it is not the one in use. Nothing answering
-/// means the network itself is the likely problem: stay put.
+/// The running connection stopped answering well: move to the best server
+/// that answers now, without dropping the current one first. The last test
+/// results give the order (no full retest in the way); the leading servers
+/// are raced and the winner takes over in place. With no results yet, a
+/// test runs first. Nothing answering means the network itself is the
+/// likely problem: stay put.
 pub async fn failover(app: &AppHandle) {
     let state = app.state::<ServersState>();
     let current = match &*state.tunnel.state.lock().await {
         TunnelState::On { server_id, .. } => server_id.clone(),
         _ => return,
     };
-    if servers_test(app.clone(), state.clone()).await.is_err() {
+    if state.store.lock().await.fastest().is_empty() && servers_test(app.clone(), state.clone()).await.is_err() {
         return;
     }
     let network = tauri::async_runtime::spawn_blocking(crate::scan::current_network).await.map(|n| n.key).unwrap_or_default();
-    let best = {
+    let others: Vec<Candidate> = {
         let store = state.store.lock().await;
-        store.fastest().into_iter().next().map(|v| {
-            let over = store.address_override(&v, &network);
-            (v.server, over)
-        })
+        store
+            .fastest()
+            .into_iter()
+            .filter(|v| v.server.id != current)
+            .map(|v| {
+                let over = store.address_override(&v, &network);
+                Candidate { server: v.server, over, fresh_ms: None }
+            })
+            .collect()
     };
-    let Some((server, over)) = best else { return };
-    if server.id == current {
-        return;
-    }
-    if state.tunnel.switch(app, &server, over.as_deref()).await.is_ok() {
+    if let Ok(server) = state.tunnel.switch_best(app, &others).await {
         let mut store = state.store.lock().await;
         store.data.selected = Some(server.id.clone());
         let _ = store.save();
         drop(store);
         crate::desktop::notify(app, "سرور عوض شد", &format!("اتصال کند شده بود؛ به {} منتقل شد.", crate::desktop::plain(&server.name)));
     }
+    // Fresh numbers for the list and for the next failover.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<ServersState>();
+        let _ = servers_test(app.clone(), state).await;
+    });
+}
+
+/// «توقف تست»: every running delay test stops; what already answered stays.
+#[tauri::command]
+pub async fn servers_test_cancel(state: State<'_, ServersState>) -> Result<(), String> {
+    let core = state.tunnel.core().await?;
+    core.call("test.cancel", json!({}), Duration::from_secs(3)).await.map_err(|e| crate::tunnel::core_message(&e))?;
+    Ok(())
 }
 
 #[tauri::command]

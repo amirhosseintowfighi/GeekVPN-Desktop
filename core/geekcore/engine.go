@@ -33,10 +33,11 @@ type engine struct {
 	running *core.Instance
 
 	scanner *cfscan.Scanner
+	tests   *testGate
 }
 
 func newEngine(o *out) *engine {
-	return &engine{out: o, scanner: cfscan.NewScanner()}
+	return &engine{out: o, scanner: cfscan.NewScanner(), tests: newTestGate()}
 }
 
 func (e *engine) handle(method string, params json.RawMessage) (any, error) {
@@ -56,7 +57,8 @@ func (e *engine) handle(method string, params json.RawMessage) (any, error) {
 		return nil, nil
 	case "core.delay":
 		p, err := decode[struct {
-			URL string `json:"url"`
+			URL       string `json:"url"`
+			TimeoutMs int64  `json:"timeoutMs"`
 		}](params)
 		if err != nil {
 			return nil, err
@@ -65,7 +67,7 @@ func (e *engine) handle(method string, params json.RawMessage) (any, error) {
 		if inst == nil {
 			return nil, errors.New("core is not running")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), timeoutOf(p.TimeoutMs, 12*time.Second))
 		defer cancel()
 		ms, err := measure(ctx, inst, p.URL)
 		if err != nil {
@@ -80,6 +82,24 @@ func (e *engine) handle(method string, params json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return e.testDelays(p), nil
+	case "test.race":
+		p, err := decode[delayTest](params)
+		if err != nil {
+			return nil, err
+		}
+		return e.race(p), nil
+	case "test.cancel":
+		e.tests.cancelAll()
+		return nil, nil
+	case "test.hold":
+		p, err := decode[struct {
+			On bool `json:"on"`
+		}](params)
+		if err != nil {
+			return nil, err
+		}
+		e.tests.setHold(p.On)
+		return nil, nil
 	case "scan.start":
 		p, err := decode[struct {
 			Config json.RawMessage `json:"config"`
@@ -145,6 +165,7 @@ func (e *engine) instance() *core.Instance {
 }
 
 func (e *engine) shutdown() {
+	e.tests.cancelAll()
 	e.scanner.Stop()
 	e.stop()
 }
@@ -179,6 +200,9 @@ type delayTest struct {
 	} `json:"items"`
 	URL         string `json:"url"`
 	Concurrency int    `json:"concurrency"`
+	// Per server, start to answer. A server that has not answered by then is
+	// blocked or too slow to use; waiting longer only holds the list up.
+	TimeoutMs int64 `json:"timeoutMs"`
 }
 
 type delayResult struct {
@@ -187,54 +211,226 @@ type delayResult struct {
 	Error string `json:"error,omitempty"`
 }
 
-// testDelays is v2rayNG's real-delay test: each config gets its own
-// in-process Xray instance with no inbounds, and an HTTP request dialled
-// through it. Results stream as test.result events and come back together.
+// Defaults: wide enough that a list of servers is tested in one or two
+// rounds, short enough that dead servers do not set the pace.
+const (
+	defaultConcurrency = 32
+	maxConcurrency     = 128
+	defaultTestTimeout = 6 * time.Second
+)
+
+func timeoutOf(ms int64, def time.Duration) time.Duration {
+	if ms <= 0 {
+		return def
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// testGate lets the app stop every running test (test.cancel) and pause new
+// probes while it connects (test.hold), so a connect never queues behind a
+// list test for the same network.
+type testGate struct {
+	mu      sync.Mutex
+	runs    map[int]context.CancelFunc
+	next    int
+	held    bool
+	release chan struct{}
+}
+
+func newTestGate() *testGate {
+	return &testGate{runs: map[int]context.CancelFunc{}, release: closedChan()}
+}
+
+func closedChan() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}
+
+func (g *testGate) begin() (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	g.mu.Lock()
+	id := g.next
+	g.next++
+	g.runs[id] = cancel
+	g.mu.Unlock()
+	return ctx, func() {
+		g.mu.Lock()
+		delete(g.runs, id)
+		g.mu.Unlock()
+		cancel()
+	}
+}
+
+func (g *testGate) cancelAll() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, c := range g.runs {
+		c()
+	}
+}
+
+func (g *testGate) setHold(on bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if on == g.held {
+		return
+	}
+	g.held = on
+	if on {
+		g.release = make(chan struct{})
+	} else {
+		close(g.release)
+	}
+}
+
+// wait blocks while a connect holds the tests back.
+func (g *testGate) wait(ctx context.Context) error {
+	g.mu.Lock()
+	ch := g.release
+	g.mu.Unlock()
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// testDelays is the real-delay test: each config gets its own in-process
+// Xray instance with no inbounds (no process, no port), and an HTTP request
+// dialled through it. Everything runs at once up to the concurrency limit;
+// results stream as test.result events as they land, and come back together.
 func (e *engine) testDelays(t delayTest) []delayResult {
+	ctx, done := e.tests.begin()
+	defer done()
+	return e.runTests(ctx, t, nil)
+}
+
+// race tests the items at once and returns the first that answers; the rest
+// are stopped. A connect uses it to pick among a few servers without paying
+// for each failure in turn. No answer at all: ms is -1 and error the last
+// failure.
+func (e *engine) race(t delayTest) delayResult {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var once sync.Once
+	winner := delayResult{Ms: -1}
+	var last string
+	var mu sync.Mutex
+	e.runTests(ctx, t, func(r delayResult) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Ms >= 0 {
+			once.Do(func() {
+				winner = r
+				cancel()
+			})
+		} else if r.Error != "" && !errors.Is(ctx.Err(), context.Canceled) {
+			last = r.Error
+		}
+	})
+	if winner.Ms < 0 {
+		winner.Error = last
+		if winner.Error == "" {
+			winner.Error = "no answer"
+		}
+	}
+	return winner
+}
+
+func (e *engine) runTests(ctx context.Context, t delayTest, onResult func(delayResult)) []delayResult {
 	n := t.Concurrency
 	if n <= 0 {
-		n = 8
+		n = defaultConcurrency
+	}
+	if n > maxConcurrency {
+		n = maxConcurrency
 	}
 	if n > len(t.Items) {
 		n = len(t.Items)
 	}
+	timeout := timeoutOf(t.TimeoutMs, defaultTestTimeout)
 	results := make([]delayResult, len(t.Items))
-	var mu sync.Mutex
-	sem := make(chan struct{}, n)
+	sem := make(chan struct{}, max(n, 1))
 	var wg sync.WaitGroup
 	for i, item := range t.Items {
+		results[i] = delayResult{ID: item.ID, Ms: -1, Error: "cancelled"}
+		if ctx.Err() != nil {
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			continue
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(i int, id string, config json.RawMessage) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			r := delayResult{ID: id, Ms: -1}
-			if ms, err := delayOf(config, t.URL); err != nil {
-				r.Error = err.Error()
+			// Only list tests yield to a connect; a race is the connect.
+			if err := e.waitUnlessRace(ctx, onResult != nil); err != nil {
+				r.Error = "cancelled"
+			} else if ms, err := delayOf(ctx, config, t.URL, timeout); err != nil {
+				r.Error = classify(ctx, err)
 			} else {
 				r.Ms = ms
 			}
-			mu.Lock()
 			results[i] = r
-			mu.Unlock()
-			e.out.emit("test.result", r)
+			if onResult != nil {
+				onResult(r)
+			}
+			// A race is the connect's own business: only list tests
+			// report each server as it lands.
+			if onResult == nil && r.Error != "cancelled" {
+				e.out.emit("test.result", r)
+			}
 		}(i, item.ID, item.Config)
 	}
 	wg.Wait()
 	return results
 }
 
-func delayOf(config json.RawMessage, url string) (int64, error) {
+func (e *engine) waitUnlessRace(ctx context.Context, race bool) error {
+	if race {
+		return ctx.Err()
+	}
+	return e.tests.wait(ctx)
+}
+
+// classify turns a failed probe into a short, stable reason.
+func classify(ctx context.Context, err error) string {
+	if ctx.Err() != nil {
+		return "cancelled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "timeout"), strings.Contains(msg, "deadline"):
+		return "timeout"
+	case strings.Contains(msg, "config:"), strings.Contains(msg, "core:"):
+		return err.Error()
+	case strings.Contains(msg, "reset"), strings.Contains(msg, "eof"), strings.Contains(msg, "closed"):
+		return "closed: " + err.Error()
+	}
+	return err.Error()
+}
+
+func delayOf(parent context.Context, config json.RawMessage, url string, timeout time.Duration) (int64, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
 	inst, err := load(config)
 	if err != nil {
 		return -1, err
 	}
 	if err := inst.Start(); err != nil {
+		_ = inst.Close()
 		return -1, err
 	}
 	defer inst.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
 	return measure(ctx, inst, url)
 }
 
@@ -246,6 +442,7 @@ func measure(ctx context.Context, inst *core.Instance, url string) (int64, error
 	}
 	tr := &http.Transport{
 		TLSHandshakeTimeout: 6 * time.Second,
+		DisableCompression:  true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dest, err := corenet.ParseDestination(network + ":" + addr)
 			if err != nil {

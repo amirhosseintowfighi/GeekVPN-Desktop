@@ -40,6 +40,92 @@ pub fn probe_url() -> String {
     PROBE_URL.to_string()
 }
 
+/// How many servers a connect probes at once.
+const RACE_MAX: usize = 8;
+/// Slow but working servers on filtered networks answer well inside this;
+/// a dead one never does.
+const RACE_TIMEOUT_MS: i64 = 7000;
+/// One live check through the running connection.
+const VERIFY_TIMEOUT_MS: i64 = 7000;
+
+/// A server a connect may use, with the clean address it uses on this
+/// network and, when it passed a real test a few minutes ago, that delay.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub server: Server,
+    pub over: Option<String>,
+    pub fresh_ms: Option<i64>,
+}
+
+/// Holds list tests back for as long as it lives.
+struct TestHold(Arc<CoreProcess>);
+
+impl TestHold {
+    async fn on(core: Arc<CoreProcess>) -> Self {
+        let _ = core.call("test.hold", json!({ "on": true }), Duration::from_secs(2)).await;
+        Self(core)
+    }
+}
+
+impl Drop for TestHold {
+    fn drop(&mut self) {
+        let core = self.0.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = core.call("test.hold", json!({ "on": false }), Duration::from_secs(2)).await;
+        });
+    }
+}
+
+/// A live check through the running core. A fresh core's first TLS or
+/// REALITY handshake sometimes fails while it warms up, so a quick miss is
+/// tried again (three times at most); a timeout is not, since waiting again
+/// rarely helps.
+pub async fn verify_retry(core: &CoreProcess) -> Result<i64, String> {
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(300 * attempt)).await;
+        }
+        let started = Instant::now();
+        match core.call("core.delay", json!({ "url": probe_url(), "timeoutMs": VERIFY_TIMEOUT_MS }), Duration::from_millis(VERIFY_TIMEOUT_MS as u64 + 3000)).await {
+            Ok(v) => return Ok(v["ms"].as_i64().unwrap_or(0)),
+            Err(e) => {
+                last = match e {
+                    CoreError::Refused(r) => {
+                        eprintln!("geekvpn: live check failed: {r}");
+                        "سرور جواب نداد.".into()
+                    }
+                    other => core_message(&other),
+                };
+                if started.elapsed().as_millis() as i64 >= VERIFY_TIMEOUT_MS * 9 / 10 {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+/// The config a delay test or a race probes: the server's outbound alone,
+/// with the customer's fragment and mux, and when our own Windows TUN is up
+/// tied to the real network card so the test does not run through itself.
+pub fn probe_config(server: &Server, over: Option<&str>, tuning: &Tuning, bind: Option<&str>) -> serde_json::Value {
+    let mut c = geek_config::delay_config(server, over);
+    tuning.apply(&mut c);
+    if let Some(iface) = bind.filter(|i| !i.trim().is_empty()) {
+        for o in c["outbounds"].as_array_mut().into_iter().flatten() {
+            if !o["streamSettings"].is_object() {
+                o["streamSettings"] = json!({});
+            }
+            if !o["streamSettings"]["sockopt"].is_object() {
+                o["streamSettings"]["sockopt"] = json!({});
+            }
+            o["streamSettings"]["sockopt"]["interface"] = json!(iface);
+        }
+    }
+    c
+}
+
 /// Everything a connect needs besides the servers.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
@@ -210,18 +296,25 @@ impl Tunnel {
         message
     }
 
-    /// Tries `candidates` in order until one carries traffic; at most three,
-    /// as the Android app does before telling the customer.
     /// Smart connect's stages before a server is tried.
     pub async fn stage(&self, app: &AppHandle, stage: Stage) {
         self.set(app, TunnelState::Connecting { server_id: String::new(), attempt: 0, of: 0, stage }).await;
     }
 
-    /// `candidates` are servers with the clean address each uses on this
-    /// network, if any.
-    pub async fn connect(self: &Arc<Self>, app: &AppHandle, candidates: Vec<(Server, Option<String>)>, opts: ConnectOptions) -> Result<(), String> {
-        let tries: Vec<(Server, Option<String>)> = candidates.into_iter().take(3).collect();
-        if tries.is_empty() {
+    /// Connects to the best of `candidates` (in order of preference).
+    ///
+    /// Fast paths, fastest first:
+    /// 1. The first candidate passed a real test a few minutes ago: it goes
+    ///    live at once and is checked right after; if the check fails the
+    ///    connection moves to another candidate (`verify_fresh`).
+    /// 2. Otherwise the leading candidates are raced: each is probed in its
+    ///    own in-process instance at the same time, the first to answer
+    ///    wins, and a dead server costs nothing but its slot.
+    ///
+    /// List tests are held back while this runs, so they never compete
+    /// with the connect for the network.
+    pub async fn connect(self: &Arc<Self>, app: &AppHandle, candidates: Vec<Candidate>, opts: ConnectOptions) -> Result<(), String> {
+        if candidates.is_empty() {
             return Err(self.fail(app, "سروری برای اتصال نیست. اول یک سرویس یا لینک اضافه کن.".into(), false).await);
         }
         // Switching modes: the other mode's pieces go first.
@@ -233,6 +326,7 @@ impl Tunnel {
             Ok(c) => c,
             Err(e) => return Err(self.fail(app, e, false).await),
         };
+        let _hold = TestHold::on(core.clone()).await;
         // TUN mode needs the helper; better to say so before trying servers.
         let helper = match opts.mode {
             Mode::Proxy => None,
@@ -249,95 +343,196 @@ impl Tunnel {
             let ours = self.live.lock().await.as_ref().and_then(|l| l.lan.as_ref().map(|x| x.port));
             (opts.lan.on && opts.lan.valid() && (ours == Some(opts.lan.port) || port_free(opts.lan.port))).then(|| opts.lan.clone())
         };
-        let of = tries.len() as u32;
-        let mut last = String::new();
-        for (i, (server, over)) in tries.iter().enumerate() {
-            self.set(app, TunnelState::Connecting { server_id: server.id.clone(), attempt: i as u32 + 1, of, stage: Stage::Connecting }).await;
-            let upstream = Upstream { port: free_port(), username: token(), password: token() };
-            let ports = local_ports();
-            let config = match opts.mode {
-                Mode::Proxy => proxy_config(server, over.as_deref(), opts.route, &opts.rules, ports, &opts.tuning),
-                Mode::Tun => tun_core_config(server, over.as_deref(), &upstream, opts.route, &opts.rules, &opts.tuning, iface.as_deref()),
-            };
-            let mut config = config;
-            if let Some(l) = &lan {
-                l.apply(&mut config);
-            }
-            match self.try_one(&core, server, &config).await {
-                Ok(delay) => {
-                    let brought_up = match &helper {
-                        None => self.point_system_proxy(&config).await.map(|note| (note, false)),
-                        Some(h) => self.tun_up(h, &upstream, &opts, server, over.as_deref()).await.map(|()| (None, opts.kill_switch.is_some())),
-                    };
-                    let (note, kill_switch) = match brought_up {
-                        Ok(x) => x,
-                        Err(e) => {
-                            let _ = core.call("core.stop", json!({}), Duration::from_secs(5)).await;
-                            // A tunnel that never came up protects nothing: the
-                            // kill switch goes too, so retrying (or fetching a
-                            // subscription) works.
-                            if let Some(h) = &helper {
-                                let _ = h.call::<serde_json::Value>(Request::TunStop, Duration::from_secs(10)).await;
-                            }
-                            return Err(self.fail(app, e, false).await);
-                        }
-                    };
-                    let since_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or_default();
-                    *self.live.lock().await = Some(Live { mode: opts.mode, route: opts.route, rules: opts.rules.clone(), tuning: opts.tuning.clone(), ports, upstream: upstream.clone(), config: config.clone(), iface: iface.clone(), lan: lan.clone() });
-                    let port = |name: &str| config["inbounds"].as_array().into_iter().flatten().find(|i| i["tag"] == name).and_then(|i| i["port"].as_u64());
-                    self.set(
-                        app,
-                        TunnelState::On {
-                            server_id: server.id.clone(),
-                            server_name: server.name.clone(),
-                            since_ms,
-                            mode: opts.mode,
-                            http_port: if helper.is_none() { port("http").unwrap_or(0) as u16 } else { 0 },
-                            socks_port: if helper.is_none() { port("socks").unwrap_or(0) as u16 } else { 0 },
-                            delay_ms: delay,
-                            kill_switch,
-                            note,
-                        },
-                    )
-                    .await;
-                    self.clone().watch(app.clone(), core.clone(), helper.clone(), kill_switch);
-                    self.clone().monitor(app.clone(), core.clone(), since_ms);
-                    return Ok(());
+        let first = &candidates[0];
+        self.set(app, TunnelState::Connecting { server_id: first.server.id.clone(), attempt: 1, of: 1, stage: Stage::Connecting }).await;
+
+        let (chosen, delay, unverified) = match first.fresh_ms {
+            Some(ms) => (0, ms, true),
+            None => {
+                let pool = &candidates[..candidates.len().min(RACE_MAX)];
+                match self.race(&core, pool, &opts.tuning, None).await {
+                    Ok((i, ms)) => (i, ms, false),
+                    Err(e) => {
+                        let msg = if pool.len() > 1 {
+                            format!("با {} سرور هم‌زمان امتحان شد و هیچ‌کدام جواب نداد. {e}", pool.len())
+                        } else {
+                            format!("اتصال برقرار نشد. {e}")
+                        };
+                        let msg = crate::diagnose::explain(msg).await;
+                        return Err(self.fail(app, msg, false).await);
+                    }
                 }
-                Err(e) => last = e,
             }
-        }
-        let _ = core.call("core.stop", json!({}), Duration::from_secs(5)).await;
-        let msg = if of > 1 {
-            format!("با {of} سرور امتحان شد و هیچ‌کدام وصل نشد. {last}")
-        } else {
-            format!("اتصال برقرار نشد. {last}")
         };
-        Err(self.fail(app, msg, false).await)
+        let pick = &candidates[chosen];
+        if chosen != 0 {
+            self.set(app, TunnelState::Connecting { server_id: pick.server.id.clone(), attempt: 1, of: 1, stage: Stage::Connecting }).await;
+        }
+        let since = self.bring_up(app, &core, helper, iface, lan, &opts, pick, delay).await?;
+        if unverified {
+            let me = self.clone();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move { me.verify_fresh(app, candidates, opts.tuning, since).await });
+        }
+        Ok(())
     }
 
-    /// Starts `config` and probes through it; the delay in ms.
-    async fn try_one(&self, core: &CoreProcess, server: &Server, config: &serde_json::Value) -> Result<i64, String> {
-        core.call("core.start", json!({ "config": config }), Duration::from_secs(15))
+    /// Probes `pool` at once in separate instances (the running connection,
+    /// if any, is untouched); the index and delay of the first to answer.
+    async fn race(&self, core: &CoreProcess, pool: &[Candidate], tuning: &Tuning, bind: Option<&str>) -> Result<(usize, i64), String> {
+        let items: Vec<_> = pool
+            .iter()
+            .enumerate()
+            .map(|(i, c)| json!({ "id": i.to_string(), "config": probe_config(&c.server, c.over.as_deref(), tuning, bind) }))
+            .collect();
+        let r = core
+            .call("test.race", json!({ "items": items, "url": probe_url(), "timeoutMs": RACE_TIMEOUT_MS }), Duration::from_millis(RACE_TIMEOUT_MS as u64 + 8000))
             .await
             .map_err(|e| core_message(&e))?;
-        // Started is not connected: only a request that got an answer is.
-        match core.call("core.delay", json!({ "url": probe_url() }), Duration::from_secs(15)).await {
-            Ok(v) => Ok(v["ms"].as_i64().unwrap_or(0)),
-            Err(e) => {
-                // The customer sees a plain sentence; the log keeps the cause
-                // for problem reports.
-                eprintln!("geekvpn: probe through {} failed: {e}", server.name);
-                let _ = core.call("core.stop", json!({}), Duration::from_secs(5)).await;
-                Err(match e {
-                    CoreError::Refused(_) => "سرور جواب نداد.".into(),
-                    other => core_message(&other),
-                })
+        let ms = r["ms"].as_i64().unwrap_or(-1);
+        match r["id"].as_str().and_then(|i| i.parse::<usize>().ok()) {
+            Some(i) if ms >= 0 && i < pool.len() => Ok((i, ms)),
+            _ => {
+                let why = r["error"].as_str().unwrap_or("");
+                eprintln!("geekvpn: no server answered the race: {why}");
+                Err(if why.contains("timeout") { "سرور در زمان مناسب جواب نداد؛ احتمالاً روی این شبکه مسدود است.".into() } else { "سرور جواب نداد.".into() })
             }
         }
+    }
+
+    /// Starts `pick`'s full config and points the system (proxy or TUN) at
+    /// it. The connection's start time, for the checks that follow it.
+    #[allow(clippy::too_many_arguments)]
+    async fn bring_up(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        core: &Arc<CoreProcess>,
+        helper: Option<Arc<HelperClient>>,
+        iface: Option<String>,
+        lan: Option<LanShare>,
+        opts: &ConnectOptions,
+        pick: &Candidate,
+        delay: i64,
+    ) -> Result<u64, String> {
+        let (server, over) = (&pick.server, pick.over.as_deref());
+        let upstream = Upstream { port: free_port(), username: token(), password: token() };
+        let ports = local_ports();
+        let mut config = match opts.mode {
+            Mode::Proxy => proxy_config(server, over, opts.route, &opts.rules, ports, &opts.tuning),
+            Mode::Tun => tun_core_config(server, over, &upstream, opts.route, &opts.rules, &opts.tuning, iface.as_deref()),
+        };
+        if let Some(l) = &lan {
+            l.apply(&mut config);
+        }
+        if let Err(e) = core.call("core.start", json!({ "config": config }), Duration::from_secs(15)).await {
+            return Err(self.fail(app, core_message(&e), false).await);
+        }
+        let brought_up = match &helper {
+            None => self.point_system_proxy(&config).await.map(|note| (note, false)),
+            Some(h) => self.tun_up(h, &upstream, opts, server, over).await.map(|()| (None, opts.kill_switch.is_some())),
+        };
+        let (note, kill_switch) = match brought_up {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = core.call("core.stop", json!({}), Duration::from_secs(5)).await;
+                // A tunnel that never came up protects nothing: the kill
+                // switch goes too, so retrying (or fetching a subscription)
+                // works.
+                if let Some(h) = &helper {
+                    let _ = h.call::<serde_json::Value>(Request::TunStop, Duration::from_secs(10)).await;
+                }
+                return Err(self.fail(app, e, false).await);
+            }
+        };
+        let since_ms = now_ms();
+        *self.live.lock().await = Some(Live { mode: opts.mode, route: opts.route, rules: opts.rules.clone(), tuning: opts.tuning.clone(), ports, upstream, config: config.clone(), iface, lan });
+        let port = |name: &str| config["inbounds"].as_array().into_iter().flatten().find(|i| i["tag"] == name).and_then(|i| i["port"].as_u64());
+        self.set(
+            app,
+            TunnelState::On {
+                server_id: server.id.clone(),
+                server_name: server.name.clone(),
+                since_ms,
+                mode: opts.mode,
+                http_port: if helper.is_none() { port("http").unwrap_or(0) as u16 } else { 0 },
+                socks_port: if helper.is_none() { port("socks").unwrap_or(0) as u16 } else { 0 },
+                delay_ms: delay,
+                kill_switch,
+                note,
+            },
+        )
+        .await;
+        self.clone().watch(app.clone(), core.clone(), helper, kill_switch);
+        self.clone().monitor(app.clone(), core.clone(), since_ms);
+        Ok(since_ms)
+    }
+
+    /// After an instant start on a recent test result: the live check that
+    /// was skipped. A pass refreshes the delay; a miss moves the connection
+    /// to whichever other candidate answers (make-before-break), or ends it.
+    async fn verify_fresh(self: Arc<Self>, app: AppHandle, candidates: Vec<Candidate>, tuning: Tuning, since: u64) {
+        let Ok(core) = self.core().await else { return };
+        let checked = verify_retry(&core).await;
+        if self.since().await != Some(since) {
+            return;
+        }
+        match checked {
+            Ok(ms) => self.set_delay(&app, ms).await,
+            Err(e) => {
+                let first = &candidates[0];
+                eprintln!("geekvpn: {} passed its last test but not the live check: {e}", first.server.name);
+                let rest: Vec<Candidate> = candidates.iter().skip(1).take(RACE_MAX).cloned().collect();
+                let bind = self.test_interface().await;
+                if let Ok((i, _)) = self.race(&core, &rest, &tuning, bind.as_deref()).await {
+                    if self.since().await == Some(since) && self.switch(&app, &rest[i].server, rest[i].over.as_deref()).await.is_ok() {
+                        crate::desktop::notify(&app, "سرور عوض شد", &format!("{} جواب نداد؛ به {} وصل شدی.", crate::desktop::plain(&first.server.name), crate::desktop::plain(&rest[i].server.name)));
+                        return;
+                    }
+                }
+                if self.since().await != Some(since) {
+                    return;
+                }
+                self.release_system_proxy().await;
+                self.stop_tun(false).await;
+                self.live.lock().await.take();
+                let _ = core.call("core.stop", json!({}), Duration::from_secs(5)).await;
+                let msg = crate::diagnose::explain(format!("{} جواب نداد. {e}", first.server.name)).await;
+                self.fail(&app, msg, false).await;
+            }
+        }
+    }
+
+    async fn set_delay(&self, app: &AppHandle, ms: i64) {
+        let mut state = self.state.lock().await;
+        if let TunnelState::On { delay_ms, .. } = &mut *state {
+            *delay_ms = ms;
+            let s = state.clone();
+            drop(state);
+            let _ = app.emit(STATE_EVENT, s);
+        }
+    }
+
+    /// Failover: races `pool` (best first) and moves the running connection
+    /// to the first that answers. The current connection carries traffic
+    /// until then and stays if none does.
+    pub async fn switch_best(&self, app: &AppHandle, pool: &[Candidate]) -> Result<Server, String> {
+        if pool.is_empty() {
+            return Err("no other server".into());
+        }
+        let core = self.core().await?;
+        let tuning = self.live.lock().await.as_ref().map(|l| l.tuning.clone()).ok_or("not connected")?;
+        let bind = self.test_interface().await;
+        let pool = &pool[..pool.len().min(RACE_MAX)];
+        let (i, _) = self.race(&core, pool, &tuning, bind.as_deref()).await?;
+        self.switch(app, &pool[i].server, pool[i].over.as_deref()).await?;
+        Ok(pool[i].server.clone())
+    }
+
+    /// The real network card tests must leave through while our own Windows
+    /// TUN holds the default route; elsewhere sing-box already lets the
+    /// core's own traffic around the TUN.
+    pub async fn test_interface(&self) -> Option<String> {
+        self.live.lock().await.as_ref().filter(|l| l.mode == Mode::Tun).and_then(|l| l.iface.clone())
     }
 
     /// Hands the helper the TUN spec for this connection.
@@ -627,18 +822,19 @@ impl Tunnel {
         self.fail(app, text.into(), blocking).await;
     }
 
-    /// Failover: the running connection moves to `server` in place, on the
-    /// same local ports (or TUN upstream), so neither the system proxy nor
-    /// sing-box sees a change. If the new server does not carry traffic,
-    /// the old config goes back.
+    /// Moves the running connection to `server` in place, on the same local
+    /// ports (or TUN upstream), so neither the system proxy nor sing-box sees
+    /// a change. Make-before-break: the new server is proven in its own
+    /// instance while the current one keeps carrying traffic, and only then
+    /// replaces it (a gap of one core start). If it does not answer, the
+    /// current connection is never touched.
     pub async fn switch(&self, app: &AppHandle, server: &Server, over: Option<&str>) -> Result<i64, String> {
         let Some(live) = self.live.lock().await.clone() else { return Err("not connected".into()) };
         let core = self.core().await?;
-        let config = match live.mode {
+        let mut config = match live.mode {
             Mode::Proxy => proxy_config(server, over, live.route, &live.rules, live.ports, &live.tuning),
             Mode::Tun => tun_core_config(server, over, &live.upstream, live.route, &live.rules, &live.tuning, live.iface.as_deref()),
         };
-        let mut config = config;
         if let Some(l) = &live.lan {
             l.apply(&mut config);
         }
@@ -650,32 +846,31 @@ impl Tunnel {
             if !ips.is_empty() {
                 if let Ok((h, _)) = self.helper().await {
                     if let Err(e) = h.call::<serde_json::Value>(Request::TunBypass { ips }, Duration::from_secs(10)).await {
-                        eprintln!("geekvpn: failover bypass not added: {e}");
+                        eprintln!("geekvpn: switch bypass not added: {e}");
                     }
                 }
             }
         }
-        match self.try_one(&core, server, &config).await {
-            Ok(delay) => {
-                *self.live.lock().await = Some(Live { config, ..live });
-                let mut state = self.state.lock().await;
-                // The connection goes on (and its timer with it); only the
-                // server changes.
-                if let TunnelState::On { server_id, server_name, delay_ms, .. } = &mut *state {
-                    *server_id = server.id.clone();
-                    server_name.clone_from(&server.name);
-                    *delay_ms = delay;
-                    let s = state.clone();
-                    drop(state);
-                    let _ = app.emit(STATE_EVENT, s);
-                }
-                Ok(delay)
-            }
-            Err(e) => {
-                let _ = core.call("core.start", json!({ "config": live.config }), Duration::from_secs(15)).await;
-                Err(e)
-            }
+        let bind = if live.mode == Mode::Tun { live.iface.clone() } else { None };
+        let candidate = Candidate { server: server.clone(), over: over.map(str::to_string), fresh_ms: None };
+        let (_, delay) = self.race(&core, std::slice::from_ref(&candidate), &live.tuning, bind.as_deref()).await?;
+        if let Err(e) = core.call("core.start", json!({ "config": config }), Duration::from_secs(15)).await {
+            let _ = core.call("core.start", json!({ "config": live.config }), Duration::from_secs(15)).await;
+            return Err(core_message(&e));
         }
+        *self.live.lock().await = Some(Live { config, ..live });
+        let mut state = self.state.lock().await;
+        // The connection goes on (and its timer with it); only the server
+        // changes.
+        if let TunnelState::On { server_id, server_name, delay_ms, .. } = &mut *state {
+            *server_id = server.id.clone();
+            server_name.clone_from(&server.name);
+            *delay_ms = delay;
+            let s = state.clone();
+            drop(state);
+            let _ = app.emit(STATE_EVENT, s);
+        }
+        Ok(delay)
     }
 
     /// While connected: the running connection's real delay every half

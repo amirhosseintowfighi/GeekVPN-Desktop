@@ -196,3 +196,31 @@ describe("customVolume", () => {
     expect(termGib(35, 90)).toBe(105);
   });
 });
+
+import { withDelay, type ServerView } from "./servers";
+
+describe("withDelay", () => {
+  const s = (id: string, delayMs: number | null, favorite = false) => ({ id, delayMs, favorite }) as ServerView;
+  const ids = (l: ServerView[]) => l.map((x) => x.id).join(",");
+
+  it("re-ranks as results land when sorting by ping", () => {
+    const list = [s("a", null), s("b", null), s("c", null)];
+    let l = withDelay(list, "c", 120, true);
+    expect(ids(l)).toBe("c,a,b");
+    l = withDelay(l, "a", 300, true);
+    expect(ids(l)).toBe("c,a,b");
+    l = withDelay(l, "b", 50, true);
+    expect(ids(l)).toBe("b,c,a");
+  });
+
+  it("keeps starred servers on top and failures last", () => {
+    const l = withDelay([s("a", 80), s("b", null, true), s("c", 40)], "c", -1, true);
+    expect(ids(l)).toBe("b,a,c");
+  });
+
+  it("only updates the number in subscription order", () => {
+    const l = withDelay([s("a", null), s("b", null)], "b", 10, false);
+    expect(ids(l)).toBe("a,b");
+    expect(l[1]?.delayMs).toBe(10);
+  });
+});

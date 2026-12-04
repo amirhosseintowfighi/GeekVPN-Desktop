@@ -39,7 +39,7 @@ export interface AppRouting {
 export interface ServerView {
   id: string;
   name: string;
-  protocol: "vless" | "vmess" | "trojan" | "shadowsocks";
+  protocol: "vless" | "vmess" | "trojan" | "shadowsocks" | "wireguard" | "hysteria2";
   address: string;
   port: number;
   network: string;
@@ -297,3 +297,19 @@ export const tools = {
   onSpeed: (f: (p: { phase: "ping" | "download" | "upload"; mbps: number }) => void) => on("speed://progress", f),
   coreLog: () => call<string>("core_log"),
 };
+
+/**
+ * A delay result landing mid-test: the server's number changes, and with
+ * «کمترین پینگ» the list re-ranks itself at once, the way the backend sorts
+ * it (fastest answer first, no answer last, starred on top, ties in
+ * subscription order), instead of waiting for the whole run.
+ */
+export function withDelay(list: ServerView[], id: string, ms: number, byPing: boolean): ServerView[] {
+  const next = list.map((s) => (s.id === id ? { ...s, delayMs: ms } : s));
+  if (!byPing) return next;
+  const ping = (s: ServerView) => (s.delayMs !== null && s.delayMs > 0 ? s.delayMs : Number.MAX_SAFE_INTEGER);
+  const order = new Map(list.map((s, i) => [s.id, i]));
+  return [...next].sort(
+    (a, b) => Number(b.favorite) - Number(a.favorite) || ping(a) - ping(b) || (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0),
+  );
+}

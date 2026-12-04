@@ -10,6 +10,9 @@ use std::path::PathBuf;
 use geek_config::{profile_key, AppRouting, CdnTarget, CleanIp, CustomRule, FailoverThreshold, Route, Server, STALE_AFTER_MS};
 use serde::{Deserialize, Serialize};
 
+/// How long a passed test lets a connect go live before its check.
+pub const FRESH_MS: i64 = 15 * 60 * 1000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
 pub enum SourceKind {
@@ -72,6 +75,9 @@ pub struct Persisted {
     pub route: Route,
     /// Last real-delay result per server id; ≤ 0 means no answer.
     pub delays: HashMap<String, i64>,
+    /// When each delay was measured (ms since the epoch): a server that
+    /// passed a few minutes ago connects at once, checked right after.
+    pub tested_at: HashMap<String, i64>,
     pub sort_by_ping: bool,
     /// «حالت اتصال».
     pub mode: Mode,
@@ -173,6 +179,7 @@ impl Default for Persisted {
             auto_select: true,
             route: Route::Smart,
             delays: HashMap::new(),
+            tested_at: HashMap::new(),
             sort_by_ping: false,
             mode: Mode::Proxy,
             kill_switch: false,
@@ -348,6 +355,13 @@ impl Store {
 
     /// Candidates for «سرور: خودکار»: every server of the active source that
     /// answered its last test, fastest first.
+    /// `id`'s delay if it answered a real test in the last `FRESH_MS`.
+    pub fn fresh(&self, id: &str, now_ms: i64) -> Option<i64> {
+        let ms = self.data.delays.get(id).copied().filter(|ms| *ms > 0)?;
+        let at = self.data.tested_at.get(id).copied()?;
+        (now_ms - at < FRESH_MS && now_ms >= at).then_some(ms)
+    }
+
     pub fn fastest(&self) -> Vec<ServerView> {
         let mut all: Vec<(i64, ServerView)> =
             self.pool().into_iter().filter_map(|v| v.delay_ms.filter(|ms| *ms > 0).map(|ms| (ms, v))).collect();
