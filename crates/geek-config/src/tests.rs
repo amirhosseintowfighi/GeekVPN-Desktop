@@ -455,3 +455,22 @@ fn ads_list_is_in_the_shipped_geo_file() {
     let ads = crate::site_rules(&file, "category-ads-all").unwrap();
     assert!(ads.domain_suffix.len() + ads.domain.len() > 100);
 }
+
+#[test]
+fn an_ip_override_keeps_the_name_in_host_and_authority() {
+    // No host, no sni, no TLS: only the address names the server.
+    let ws = Server::parse("vless://11111111-2222-3333-4444-555555555555@cdn.example.com:80?type=ws&path=%2Fw#ws").unwrap();
+    let o = ws.outbound("proxy", Some("104.16.1.1"));
+    assert_eq!(o["settings"]["vnext"][0]["address"], "104.16.1.1");
+    assert_eq!(o["streamSettings"]["wsSettings"]["host"], "cdn.example.com");
+    // gRPC: authority only when the address was swapped.
+    let g = Server::parse("vless://11111111-2222-3333-4444-555555555555@g.example.com:443?type=grpc&security=tls&serviceName=svc&sni=front.example.com#g").unwrap();
+    assert_eq!(g.outbound("proxy", Some("104.16.1.1"))["streamSettings"]["grpcSettings"]["authority"], "front.example.com");
+    assert!(g.outbound("proxy", None)["streamSettings"]["grpcSettings"].get("authority").is_none());
+    // A link that is already an IP has no name to keep.
+    let ip = Server::parse("vless://11111111-2222-3333-4444-555555555555@5.6.7.8:80?type=ws#ip").unwrap();
+    assert_eq!(ip.outbound("proxy", Some("5.6.7.8"))["streamSettings"]["wsSettings"]["host"], "");
+    // An explicit host still wins.
+    let h = Server::parse("vless://11111111-2222-3333-4444-555555555555@a.example.com:80?type=ws&host=b.example.com#h").unwrap();
+    assert_eq!(h.outbound("proxy", Some("1.2.3.4"))["streamSettings"]["wsSettings"]["host"], "b.example.com");
+}

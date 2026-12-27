@@ -1,0 +1,2396 @@
+diff --git a/apps/desktop/src-tauri/src/endpoint.rs b/apps/desktop/src-tauri/src/endpoint.rs
+new file mode 100644
+index 0000000..e88466d
+--- /dev/null
++++ b/apps/desktop/src-tauri/src/endpoint.rs
+@@ -0,0 +1,240 @@
++//! Servers' own names, looked up before the core dials them, so that a
++//! filtered or hijacked resolver's private answer (10.10.34.x and the like)
++//! never becomes the address. See `geek_config::endpoint` for the rules.
++//!
++//! Foreign resolvers first, then domestic ones, each group asked at once;
++//! the first public answer wins. A name nobody answers usably is left to
++//! the core, as before. Answers are kept for half an hour (misses for two),
++//! so a test followed by a connect asks once.
++
++use std::collections::HashMap;
++use std::net::Ipv4Addr;
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++use futures_util::stream::{self, StreamExt};
++use geek_config::endpoint::{
++    answers, first_usable, lookup_name, query, DOMESTIC_RESOLVERS, FOREIGN_RESOLVERS,
++};
++
++/// How long one group of resolvers gets.
++const TIER_TIMEOUT: Duration = Duration::from_millis(1500);
++/// Longer than a test result stays «fresh» (15 min), so an instant start
++/// after a test never waits on a lookup.
++const HIT_TTL: Duration = Duration::from_secs(1800);
++const MISS_TTL: Duration = Duration::from_secs(120);
++/// Names looked up at once.
++const PARALLEL: usize = 32;
++
++#[derive(Default)]
++pub struct Endpoints {
++    cache: Mutex<HashMap<String, (Option<Ipv4Addr>, Instant)>>,
++}
++
++impl Endpoints {
++    /// For each server address that is a name: the public IP to dial
++    /// instead. Addresses that are IPs, or got no usable answer, are absent.
++    pub async fn pin<'a>(
++        &self,
++        addresses: impl IntoIterator<Item = &'a str>,
++    ) -> HashMap<String, String> {
++        let mut want: Vec<(String, String)> = Vec::new();
++        let mut out = HashMap::new();
++        for a in addresses {
++            let Some(name) = lookup_name(a) else { continue };
++            if out.contains_key(a) || want.iter().any(|(w, _)| w == a) {
++                continue;
++            }
++            match self.cached(&name) {
++                Some(Some(ip)) => {
++                    out.insert(a.to_string(), ip.to_string());
++                }
++                Some(None) => {}
++                None => want.push((a.to_string(), name)),
++            }
++        }
++        let found: Vec<(String, String, Option<Ipv4Addr>)> = stream::iter(want)
++            .map(|(a, name)| async move {
++                let ip = resolve(&name).await;
++                (a, name, ip)
++            })
++            .buffer_unordered(PARALLEL)
++            .collect()
++            .await;
++        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
++        for (a, name, ip) in found {
++            cache.insert(name, (ip, Instant::now()));
++            if let Some(ip) = ip {
++                out.insert(a, ip.to_string());
++            }
++        }
++        out
++    }
++
++    fn cached(&self, name: &str) -> Option<Option<Ipv4Addr>> {
++        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
++        let (ip, at) = cache.get(name)?;
++        let ttl = if ip.is_some() { HIT_TTL } else { MISS_TTL };
++        (at.elapsed() < ttl).then_some(*ip)
++    }
++}
++
++async fn resolve(name: &str) -> Option<Ipv4Addr> {
++    let at53 = |list: &[&'static str]| list.iter().map(|r| (*r, 53)).collect::<Vec<_>>();
++    if let Some(ip) = tier(&at53(&FOREIGN_RESOLVERS), name).await {
++        return Some(ip);
++    }
++    let ip = tier(&at53(&DOMESTIC_RESOLVERS), name).await;
++    if ip.is_none() {
++        eprintln!("geekvpn: no usable answer for a server name; the core resolves it");
++    }
++    ip
++}
++
++/// Every resolver of a group at once; the first usable answer.
++async fn tier(resolvers: &[(&str, u16)], name: &str) -> Option<Ipv4Addr> {
++    let asks = resolvers.iter().map(|r| {
++        Box::pin(async move {
++            match ask(*r, name).await {
++                Some(ip) => Ok(ip),
++                None => Err(()),
++            }
++        })
++    });
++    tokio::time::timeout(TIER_TIMEOUT, futures_util::future::select_ok(asks))
++        .await
++        .ok()?
++        .ok()
++        .map(|(ip, _)| ip)
++}
++
++/// One A query over UDP. A reply with only unusable addresses (a block
++/// page's) counts as no answer, so the group's other resolvers can still win.
++async fn ask(resolver: (&str, u16), name: &str) -> Option<Ipv4Addr> {
++    let b = uuid::Uuid::new_v4();
++    let id = u16::from_be_bytes([b.as_bytes()[0], b.as_bytes()[1]]);
++    let q = query(id, name)?;
++    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
++    sock.connect(resolver).await.ok()?;
++    sock.send(&q).await.ok()?;
++    let mut buf = [0u8; 1500];
++    // Several replies can arrive (an injected one first): read until one is
++    // ours and usable, or the group's time is up.
++    loop {
++        let n = sock.recv(&mut buf).await.ok()?;
++        if let Some(ip) = first_usable(&answers(id, &buf[..n])) {
++            return Some(ip);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn ips_and_bad_names_are_not_looked_up() {
++        let e = Endpoints::default();
++        let pinned = tauri::async_runtime::block_on(e.pin([
++            "1.2.3.4",
++            "[2001:db8::1]",
++            "localhost",
++            "printer.local",
++            "",
++        ]));
++        assert!(pinned.is_empty());
++        assert!(e.cache.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn cached_answers_are_used_and_misses_skipped() {
++        let e = Endpoints::default();
++        {
++            let mut c = e.cache.lock().unwrap();
++            c.insert(
++                "a.example.com".into(),
++                (Some(Ipv4Addr::new(104, 16, 1, 1)), Instant::now()),
++            );
++            c.insert("b.example.com".into(), (None, Instant::now()));
++        }
++        let pinned = tauri::async_runtime::block_on(e.pin(["A.Example.com", "b.example.com"]));
++        assert_eq!(
++            pinned.get("A.Example.com").map(String::as_str),
++            Some("104.16.1.1")
++        );
++        assert!(!pinned.contains_key("b.example.com"));
++    }
++
++    #[test]
++    fn stale_entries_expire() {
++        let e = Endpoints::default();
++        let old = Instant::now().checked_sub(HIT_TTL + Duration::from_secs(1));
++        if let Some(old) = old {
++            e.cache.lock().unwrap().insert(
++                "a.example.com".into(),
++                (Some(Ipv4Addr::new(1, 1, 1, 1)), old),
++            );
++            assert_eq!(e.cached("a.example.com"), None);
++        }
++    }
++
++    /// Real resolvers over the network: `cargo test -p geekvpn-desktop live_lookup -- --ignored`.
++    #[test]
++    #[ignore = "needs UDP 53 to the internet"]
++    fn live_lookup() {
++        let e = Endpoints::default();
++        let pinned = tauri::async_runtime::block_on(e.pin(["one.one.one.one"]));
++        let ip: Ipv4Addr = pinned
++            .get("one.one.one.one")
++            .expect("an answer")
++            .parse()
++            .unwrap();
++        assert!(geek_config::endpoint::usable(ip));
++    }
++
++    /// A resolver on localhost that answers every query with `replies`,
++    /// in order (an injected block-page answer can come before the real one).
++    fn fake_resolver(replies: Vec<Vec<[u8; 4]>>) -> u16 {
++        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++        let port = sock.local_addr().unwrap().port();
++        std::thread::spawn(move || {
++            let mut buf = [0u8; 512];
++            while let Ok((n, from)) = sock.recv_from(&mut buf) {
++                for ips in &replies {
++                    let mut p = buf[..n].to_vec();
++                    p[2] |= 0x80;
++                    p[7] = ips.len() as u8;
++                    for ip in ips {
++                        p.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
++                        p.extend_from_slice(ip);
++                    }
++                    let _ = sock.send_to(&p, from);
++                }
++            }
++        });
++        port
++    }
++
++    #[test]
++    fn a_poisoned_reply_is_skipped_for_the_real_one() {
++        let port = fake_resolver(vec![vec![[10, 10, 34, 35]], vec![[104, 16, 1, 1]]]);
++        let ip = tauri::async_runtime::block_on(tier(&[("127.0.0.1", port)], "a.example.com"));
++        assert_eq!(ip, Some(Ipv4Addr::new(104, 16, 1, 1)));
++    }
++
++    #[test]
++    fn only_poisoned_answers_mean_no_answer() {
++        let bad = fake_resolver(vec![vec![[10, 10, 34, 36], [192, 168, 1, 1]]]);
++        let started = Instant::now();
++        let ip = tauri::async_runtime::block_on(tier(&[("127.0.0.1", bad)], "a.example.com"));
++        assert_eq!(ip, None);
++        assert!(started.elapsed() < TIER_TIMEOUT + Duration::from_millis(500));
++        // Another resolver of the group still wins.
++        let good = fake_resolver(vec![vec![[5, 6, 7, 8]]]);
++        let ip = tauri::async_runtime::block_on(tier(
++            &[("127.0.0.1", bad), ("127.0.0.1", good)],
++            "a.example.com",
++        ));
++        assert_eq!(ip, Some(Ipv4Addr::new(5, 6, 7, 8)));
++    }
++}
+diff --git a/apps/desktop/src-tauri/src/lib.rs b/apps/desktop/src-tauri/src/lib.rs
+index 4ea9370..71abb21 100644
+--- a/apps/desktop/src-tauri/src/lib.rs
++++ b/apps/desktop/src-tauri/src/lib.rs
+@@ -4,6 +4,7 @@ mod cap;
+ mod deeplink;
+ mod desktop;
+ mod diagnose;
++mod endpoint;
+ mod history;
+ mod lan;
+ mod leak;
+diff --git a/apps/desktop/src-tauri/src/servers.rs b/apps/desktop/src-tauri/src/servers.rs
+index 1baeef2..1b6c597 100644
+--- a/apps/desktop/src-tauri/src/servers.rs
++++ b/apps/desktop/src-tauri/src/servers.rs
+@@ -554,7 +554,10 @@ pub async fn servers_test(app: AppHandle, state: State<'_, ServersState>) -> Res
+     // Round 0: every server on its own address.
+     let bind = state.tunnel.test_interface().await;
+     let tested = |s: &Server, ip: Option<&str>| crate::tunnel::probe_config(s, ip, &tuning, bind.as_deref());
+-    let mut items: Vec<_> = views.iter().map(|v| json!({ "id": v.server.id, "config": tested(&v.server, None) })).collect();
++    // Names are looked up past poisoned answers first, as connect does, so
++    // the test dials what a connection would.
++    let pinned = state.tunnel.endpoints.pin(views.iter().map(|v| v.server.address.as_str())).await;
++    let mut items: Vec<_> = views.iter().map(|v| json!({ "id": v.server.id, "config": tested(&v.server, pinned.get(&v.server.address).map(String::as_str)) })).collect();
+     for ip in &ips {
+         for v in &scannable {
+             items.push(json!({ "id": format!("{}@{ip}", v.server.id), "config": tested(&v.server, Some(ip)) }));
+diff --git a/apps/desktop/src-tauri/src/system.rs b/apps/desktop/src-tauri/src/system.rs
+index 426bb40..9abd593 100644
+--- a/apps/desktop/src-tauri/src/system.rs
++++ b/apps/desktop/src-tauri/src/system.rs
+@@ -290,13 +290,36 @@ pub async fn connections_close(state: State<'_, ServersState>, id: Option<String
+ 
+ // -- Programs, for «تونل برنامه‌ای» ---------------------------------------------------
+ 
+-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
++#[derive(Debug, Serialize, PartialEq, Eq)]
+ #[serde(rename_all = "camelCase")]
+ pub struct ProgramView {
+     name: String,
+     path: String,
+ }
+ 
++/// Whether an executable belongs to the operating system rather than being
++/// something the customer runs. A guess from where it lives, used only for
++/// the order of the list.
++fn is_system_path(path: &str) -> bool {
++    let p = path.replace('\\', "/").to_lowercase();
++    // macOS keeps its own apps (Safari, Mail) under /System too.
++    if p.contains("/applications/") {
++        return false;
++    }
++    let windows = p.as_bytes().get(1) == Some(&b':') && p[2..].starts_with("/windows/");
++    windows
++        || ["/system/", "/library/apple/", "/sbin/", "/usr/sbin/", "/usr/libexec/", "/usr/lib/systemd/", "/lib/systemd/"]
++            .iter()
++            .any(|d| p.starts_with(d))
++}
++
++/// One entry per executable, by name, the system's own after the rest.
++fn in_order(mut list: Vec<ProgramView>) -> Vec<ProgramView> {
++    list.sort_by_cached_key(|p| (is_system_path(&p.path), p.name.to_lowercase(), p.path.clone()));
++    list.dedup();
++    list
++}
++
+ /// Running programs with an executable on disk, one entry per executable.
+ #[tauri::command]
+ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
+@@ -305,7 +328,7 @@ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
+         let mut sys = System::new();
+         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_exe(UpdateKind::Always));
+         let own = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+-        let mut out: Vec<ProgramView> = sys
++        let out: Vec<ProgramView> = sys
+             .processes()
+             .values()
+             .filter_map(|p| p.exe().map(|e| e.to_path_buf()))
+@@ -316,9 +339,7 @@ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
+             })
+             .filter(|p| !p.name.is_empty())
+             .collect();
+-        out.sort();
+-        out.dedup();
+-        out
++        in_order(out)
+     })
+     .await
+     .map_err(|e| e.to_string())
+@@ -326,6 +347,30 @@ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn the_customers_programs_come_before_the_systems() {
++        let list = [
++            r"C:\Windows\System32\svchost.exe",
++            r"C:\Program Files\Telegram\Telegram.exe",
++            r"c:\windows\explorer.exe",
++            r"C:\Program Files\app\brave.exe",
++            r"C:\Windows\System32\svchost.exe",
++        ]
++        .map(|p| super::ProgramView { name: p.rsplit('\\').next().unwrap().trim_end_matches(".exe").into(), path: p.into() });
++        let names: Vec<String> = super::in_order(list.into()).into_iter().map(|p| p.name).collect();
++        assert_eq!(names, ["brave", "Telegram", "explorer", "svchost"]);
++    }
++
++    #[test]
++    fn system_programs_by_where_they_live() {
++        for p in ["/usr/lib/systemd/systemd-journald", "/usr/libexec/trustd", "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", r"D:\Windows\regedit.exe"] {
++            assert!(super::is_system_path(p), "{p}");
++        }
++        for p in ["/usr/lib/firefox/firefox", "/usr/bin/curl", "/Applications/Telegram.app/Contents/MacOS/Telegram", "/System/Applications/Mail.app/Contents/MacOS/Mail", r"C:\Windows Apps\x.exe", "é:x", ""] {
++            assert!(!super::is_system_path(p), "{p}");
++        }
++    }
++
+     #[test]
+     fn clash_connection_fields() {
+         let c: super::ClashConn = serde_json::from_value(serde_json::json!({
+diff --git a/apps/desktop/src-tauri/src/tools.rs b/apps/desktop/src-tauri/src/tools.rs
+index 043c1cc..ed6162c 100644
+--- a/apps/desktop/src-tauri/src/tools.rs
++++ b/apps/desktop/src-tauri/src/tools.rs
+@@ -1,7 +1,7 @@
+ //! «تست سرعت» and «لاگ هسته».
+ //!
+-//! The speed test is the Android app's: Cloudflare's speed endpoints, five
+-//! pings (the median counts), then download and upload, each stopped at ten
++//! The speed test is the Android app's: Cloudflare's speed endpoints, up to
++//! twenty pings (the median counts), then download and upload, each stopped at ten
+ //! seconds or its byte budget. Connected in proxy mode it goes through the
+ //! local HTTP proxy; in TUN mode the app's own traffic is in the tunnel
+ //! anyway; disconnected it measures the network itself.
+@@ -18,7 +18,11 @@ use crate::tunnel::TunnelState;
+ 
+ pub const PROGRESS: &str = "speed://progress";
+ const BASE: &str = "https://speed.cloudflare.com";
+-const PINGS: usize = 5;
++const PINGS: usize = 20;
++/// The pings stop here even if fewer were sent (a slow link).
++const PING_PHASE: Duration = Duration::from_secs(4);
++/// One without an answer by now is lost.
++const PING_TIMEOUT: Duration = Duration::from_secs(3);
+ const DOWNLOAD_BYTES: u64 = 50_000_000;
+ const UPLOAD_BYTES: u64 = 20_000_000;
+ const PHASE: Duration = Duration::from_secs(10);
+@@ -35,6 +39,9 @@ pub struct SpeedRun {
+ pub struct SpeedResult {
+     ping_ms: Option<u64>,
+     jitter_ms: Option<u64>,
++    /// The spread behind the median: a line can have a good ping and still
++    /// stutter in calls and games.
++    quality: Option<Quality>,
+     download_mbps: Option<f64>,
+     upload_mbps: Option<f64>,
+     /// Through the tunnel, or the network itself.
+@@ -50,6 +57,35 @@ fn mbps(bytes: u64, elapsed: Duration) -> f64 {
+     }
+ }
+ 
++#[derive(Debug, Serialize, PartialEq)]
++#[serde(rename_all = "camelCase")]
++pub struct Quality {
++    min_ms: u64,
++    max_ms: u64,
++    /// 95 of 100 pings are at least this quick (nearest rank).
++    p95_ms: u64,
++    /// Pings far above the usual one: twice the median, and 30 ms more.
++    spikes: usize,
++    /// Pings with no answer, of `sent`.
++    lost: usize,
++    sent: usize,
++}
++
++/// `None` when nothing came back.
++fn quality(pings: &[u64], lost: usize) -> Option<Quality> {
++    let mut v = pings.to_vec();
++    v.sort_unstable();
++    let mid = median(v.clone())?;
++    Some(Quality {
++        min_ms: v[0],
++        max_ms: v[v.len() - 1],
++        p95_ms: v[(v.len() * 95).div_ceil(100) - 1],
++        spikes: v.iter().filter(|p| **p >= mid * 2 && **p >= mid + 30).count(),
++        lost,
++        sent: v.len() + lost,
++    })
++}
++
+ /// The middle value, so one slow handshake does not set the number.
+ fn median(mut v: Vec<u64>) -> Option<u64> {
+     v.sort_unstable();
+@@ -93,20 +129,34 @@ async fn measure(app: &AppHandle, run: &SpeedRun, proxy: Option<u16>) -> Result<
+     };
+ 
+     // Ping: time to first byte of an empty download.
+-    let mut pings = vec![];
+-    for _ in 0..PINGS {
+-        if cancelled() {
++    let ask = |limit: Duration| {
++        let req = client.get(format!("{BASE}/__down?bytes=0")).timeout(limit);
++        async move {
++            let start = Instant::now();
++            let r = req.send().await.ok().filter(|r| r.status().is_success())?;
++            let _ = r.bytes().await;
++            Some(start.elapsed().as_millis() as u64)
++        }
++    };
++    // The first opens the connection (DNS, TCP, TLS), which is not the
++    // line's ping; it only stands in if nothing after it answers.
++    let mut opened = None;
++    for _ in 0..3 {
++        if opened.is_some() || cancelled() {
+             break;
+         }
+-        let start = Instant::now();
+-        if let Ok(r) = client.get(format!("{BASE}/__down?bytes=0")).send().await {
+-            if r.status().is_success() {
+-                let _ = r.bytes().await;
+-                pings.push(start.elapsed().as_millis() as u64);
+-            }
++        opened = ask(Duration::from_secs(30)).await;
++    }
++    let (mut pings, mut lost) = (vec![], 0);
++    let start = Instant::now();
++    while opened.is_some() && pings.len() + lost < PINGS && start.elapsed() < PING_PHASE && !cancelled() {
++        match ask(PING_TIMEOUT).await {
++            Some(ms) => pings.push(ms),
++            None => lost += 1,
+         }
+     }
+-    let ping = median(pings.clone());
++    let quality = quality(&pings, lost);
++    let ping = median(pings.clone()).or(opened);
+     if ping.is_none() {
+         return Err("به سرور تست سرعت (Cloudflare) نرسید.".into());
+     }
+@@ -179,7 +229,7 @@ async fn measure(app: &AppHandle, run: &SpeedRun, proxy: Option<u16>) -> Result<
+         }
+         emit("upload", up.unwrap_or(0.0));
+     }
+-    Ok(SpeedResult { ping_ms: ping, jitter_ms: jitter, download_mbps: down, upload_mbps: up, through_vpn: false })
++    Ok(SpeedResult { ping_ms: ping, jitter_ms: jitter, quality, download_mbps: down, upload_mbps: up, through_vpn: false })
+ }
+ 
+ /// «لاگ هسته»: the last lines geekcore wrote (Xray's log), for problem
+@@ -200,6 +250,27 @@ mod tests {
+         assert_eq!(super::median(vec![90, 30, 400, 50, 60]), Some(60));
+         assert_eq!(super::median(vec![]), None);
+     }
++
++    #[test]
++    fn quality_shows_what_the_median_hides() {
++        assert_eq!(super::quality(&[], 3), None);
++        let one = super::quality(&[40], 0).unwrap();
++        assert_eq!((one.min_ms, one.p95_ms, one.max_ms, one.spikes, one.sent), (40, 40, 40, 0, 1));
++        // 18 steady pings and two stalls, one lost.
++        let mut v = vec![50; 18];
++        v.extend([400, 300]);
++        let q = super::quality(&v, 1).unwrap();
++        assert_eq!((q.min_ms, q.p95_ms, q.max_ms), (50, 300, 400));
++        assert_eq!((q.spikes, q.lost, q.sent), (2, 1, 21));
++        // On a very quick line, doubling a few ms is no spike.
++        assert_eq!(super::quality(&[5, 5, 5, 12], 0).unwrap().spikes, 0);
++    }
++
++    #[test]
++    fn the_app_reads_quality_in_camel_case() {
++        let v = serde_json::to_value(super::quality(&[10, 20], 1)).unwrap();
++        assert_eq!(v, serde_json::json!({ "minMs": 10, "maxMs": 20, "p95Ms": 20, "spikes": 0, "lost": 1, "sent": 3 }));
++    }
+ }
+ 
+ /// «IP خروجی»: the address and country the internet sees, asked through
+diff --git a/apps/desktop/src-tauri/src/tunnel.rs b/apps/desktop/src-tauri/src/tunnel.rs
+index 6fa75e3..7383154 100644
+--- a/apps/desktop/src-tauri/src/tunnel.rs
++++ b/apps/desktop/src-tauri/src/tunnel.rs
+@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
+ use geek_config::{client_config, LanShare, iran_rules, tun_upstream_config, AppRouting, CustomRule, LocalPorts, Route, RuleLists, Server, TunSpec, Tuning, Upstream};
+ use geek_core::{CoreError, CoreProcess};
+ use geek_ipc::{ErrorCode, Event, Hello, HelperClient, IpcError, KillSwitch, Request, TunInfo, PROTOCOL};
+-use geek_netplat::{apply_system_proxy, restore_system_proxy, ProxySpec, Snapshot};
++use geek_netplat::{apply_system_proxy_journaled, restore_system_proxy, ProxyJournal, ProxySpec, Snapshot};
+ use serde::Serialize;
+ use serde_json::json;
+ use tauri::{AppHandle, Emitter, Manager};
+@@ -238,6 +238,8 @@ pub struct Tunnel {
+     pub history: crate::history::History,
+     /// Why the next `Off` happens; back to «دستی» once booked.
+     end: std::sync::Mutex<End>,
++    /// Servers' names, looked up past poisoned answers (see endpoint.rs).
++    pub endpoints: crate::endpoint::Endpoints,
+ }
+ 
+ impl Tunnel {
+@@ -258,17 +260,20 @@ impl Tunnel {
+             last_failure: std::sync::Mutex::new(None),
+             history: crate::history::History::load(history_file),
+             end: std::sync::Mutex::new(End::Manual),
++            endpoints: crate::endpoint::Endpoints::default(),
+         }
+     }
+ 
+     /// At start-up: if the last run died with the system proxy set, put the
+     /// user's own settings back.
+     pub fn recover(&self) {
+-        if let Ok(bytes) = std::fs::read(&self.snapshot_file) {
+-            if let Ok(snap) = serde_json::from_slice::<Snapshot>(&bytes) {
+-                let _ = restore_system_proxy(&snap);
+-            }
+-            let _ = std::fs::remove_file(&self.snapshot_file);
++        // The journal stays until the restore works: a failure now is tried
++        // again at the next start instead of leaving the proxy pointed at a
++        // port nothing listens on.
++        match self.journal().restore() {
++            Ok(true) => eprintln!("geekvpn: put back the system proxy an earlier run left changed"),
++            Ok(false) => {}
++            Err(e) => eprintln!("geekvpn: restoring the system proxy an earlier run left failed: {e}"),
+         }
+     }
+ 
+@@ -348,10 +353,12 @@ impl Tunnel {
+     ///
+     /// List tests are held back while this runs, so they never compete
+     /// with the connect for the network.
+-    pub async fn connect(self: &Arc<Self>, app: &AppHandle, candidates: Vec<Candidate>, opts: ConnectOptions) -> Result<(), String> {
++    pub async fn connect(self: &Arc<Self>, app: &AppHandle, mut candidates: Vec<Candidate>, opts: ConnectOptions) -> Result<(), String> {
+         if candidates.is_empty() {
+             return Err(self.fail(app, "سروری برای اتصال نیست. اول یک سرویس یا لینک اضافه کن.".into(), false).await);
+         }
++        let pool = candidates.len().min(RACE_MAX);
++        self.pin(&mut candidates[..pool]).await;
+         // Switching modes: the other mode's pieces go first.
+         match opts.mode {
+             Mode::Proxy => self.stop_tun(false).await,
+@@ -463,7 +470,9 @@ impl Tunnel {
+             return Err(self.fail(app, core_message(&e), false).await);
+         }
+         let brought_up = match &helper {
+-            None => self.point_system_proxy(&config).await.map(|note| (note, false)),
++            // An unsupported desktop says so; otherwise, ports other than the
++            // usual ones are worth a line (other apps may be set to 10808).
++            None => self.point_system_proxy(&config).await.map(|note| (note.or_else(|| ports_note(ports)), false)),
+             Some(h) => self.tun_up(h, &upstream, opts, server, over).await.map(|()| (None, opts.kill_switch.is_some())),
+         };
+         let (note, kill_switch) = match brought_up {
+@@ -558,12 +567,24 @@ impl Tunnel {
+         let core = self.core().await?;
+         let tuning = self.live.lock().await.as_ref().map(|l| l.tuning.clone()).ok_or("not connected")?;
+         let bind = self.test_interface().await;
+-        let pool = &pool[..pool.len().min(RACE_MAX)];
++        let mut pool = pool[..pool.len().min(RACE_MAX)].to_vec();
++        self.pin(&mut pool).await;
++        let pool = &pool[..];
+         let (i, _) = self.race(&core, pool, &tuning, bind.as_deref()).await?;
+         self.switch(app, &pool[i].server, pool[i].over.as_deref()).await?;
+         Ok(pool[i].server.clone())
+     }
+ 
++    /// Candidates without a clean IP of their own dial their name's public
++    /// address (looked up past poisoned answers); SNI and Host keep the
++    /// name. A name with no usable answer is left to the core.
++    pub async fn pin(&self, candidates: &mut [Candidate]) {
++        let pinned = self.endpoints.pin(candidates.iter().filter(|c| c.over.is_none()).map(|c| c.server.address.as_str())).await;
++        for c in candidates.iter_mut().filter(|c| c.over.is_none()) {
++            c.over = pinned.get(&c.server.address).cloned();
++        }
++    }
++
+     /// The running connection's local HTTP proxy, for downloads that should
+     /// also try the tunnel (system-proxy mode; in TUN mode everything goes
+     /// through it anyway).
+@@ -710,13 +731,17 @@ impl Tunnel {
+         };
+         let spec = ProxySpec { http_port: port("http"), socks_port: port("socks") };
+         let mut slot = self.proxy.lock().await;
+-        // Reconnecting: the saved snapshot is still the user's, keep it.
++        let journal = self.journal();
++        // Reconnecting: put the user's settings back first. If that fails the
++        // journal keeps them, and the apply below keeps the journal.
+         if let Some(prev) = slot.as_ref() {
+-            if let Err(e) = restore_system_proxy(prev) {
+-                eprintln!("geekvpn: restore_system_proxy (reconnect) failed: {e}");
++            match restore_system_proxy(prev) {
++                Ok(()) => journal.clear(),
++                Err(e) => eprintln!("geekvpn: restore_system_proxy (reconnect) failed: {e}"),
+             }
+         }
+-        let snap = match apply_system_proxy(&spec) {
++        // The user's settings are on disk before anything changes.
++        let snap = match apply_system_proxy_journaled(&spec, &journal) {
+             Ok(s) => s,
+             Err(geek_netplat::NetError::Unsupported) => {
+                 return Ok(Some(format!(
+@@ -726,25 +751,21 @@ impl Tunnel {
+             }
+             Err(e) => return Err(e.user_message()),
+         };
+-        if let Ok(bytes) = serde_json::to_vec(&snap) {
+-            let _ = std::fs::write(&self.snapshot_file, bytes);
+-            #[cfg(unix)]
+-            {
+-                use std::os::unix::fs::PermissionsExt;
+-                let _ = std::fs::set_permissions(&self.snapshot_file, std::fs::Permissions::from_mode(0o600));
+-            }
+-        }
+         *slot = Some(snap);
+         Ok(None)
+     }
+ 
+     async fn release_system_proxy(&self) {
+-        if let Some(snap) = self.proxy.lock().await.take() {
+-            if let Err(e) = restore_system_proxy(&snap) {
+-                eprintln!("geekvpn: restore_system_proxy failed: {e}");
+-            }
++        let Some(snap) = self.proxy.lock().await.take() else { return };
++        match restore_system_proxy(&snap) {
++            Ok(()) => self.journal().clear(),
++            // Kept on disk: the next start tries again.
++            Err(e) => eprintln!("geekvpn: restore_system_proxy failed: {e}"),
+         }
+-        let _ = std::fs::remove_file(&self.snapshot_file);
++    }
++
++    fn journal(&self) -> ProxyJournal {
++        ProxyJournal::new(&self.snapshot_file)
+     }
+ 
+     /// Stops the TUN and releases the kill switch. With `leave_strict`, a
+@@ -1230,6 +1251,21 @@ fn token() -> String {
+ 
+ /// 10808/10809 when free (people point other apps at them by hand, as with
+ /// v2rayN), otherwise whatever the OS gives.
++const DEFAULT_SOCKS: u16 = 10808;
++const DEFAULT_HTTP: u16 = 10809;
++
++/// When another program holds the usual ports, this connection runs on
++/// others for now; the setting is unchanged and the next connect tries the
++/// usual ones again.
++fn ports_note(ports: LocalPorts) -> Option<String> {
++    (ports.socks != DEFAULT_SOCKS || ports.http != DEFAULT_HTTP).then(|| {
++        format!(
++            "برنامه‌ی دیگری پورت {DEFAULT_SOCKS} یا {DEFAULT_HTTP} را گرفته بود؛ این اتصال روی {} (SOCKS) و {} (HTTP) است. اتصال بعدی دوباره پورت‌های همیشگی را امتحان می‌کند.",
++            ports.socks, ports.http
++        )
++    })
++}
++
+ fn local_ports() -> LocalPorts {
+     let pick = |want: u16| {
+         TcpListener::bind(("127.0.0.1", want))
+@@ -1238,8 +1274,8 @@ fn local_ports() -> LocalPorts {
+             .map(|a| a.port())
+             .unwrap_or(want)
+     };
+-    let socks = pick(10808);
+-    let mut http = pick(10809);
++    let socks = pick(DEFAULT_SOCKS);
++    let mut http = pick(DEFAULT_HTTP);
+     if http == socks {
+         http = pick(0);
+     }
+@@ -1257,3 +1293,26 @@ pub fn core_message(e: &CoreError) -> String {
+         CoreError::Refused(r) => format!("کانفیگ این سرور اجرا نشد: {r}"),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_unusual_ports_get_a_note() {
++        assert_eq!(ports_note(LocalPorts { socks: DEFAULT_SOCKS, http: DEFAULT_HTTP }), None);
++        let note = ports_note(LocalPorts { socks: 40001, http: DEFAULT_HTTP }).unwrap();
++        assert!(note.contains("40001") && note.contains("10809"), "{note}");
++    }
++
++    #[test]
++    fn a_held_port_is_not_used_and_the_default_stays() {
++        // Another program on 10808 (if this machine had it free).
++        let Ok(held) = TcpListener::bind(("127.0.0.1", DEFAULT_SOCKS)) else { return };
++        let ports = local_ports();
++        assert_ne!(ports.socks, DEFAULT_SOCKS);
++        assert_ne!(ports.socks, ports.http);
++        assert!(ports_note(ports).is_some());
++        drop(held);
++    }
++}
+diff --git a/apps/desktop/src/design-system/icon-paths.ts b/apps/desktop/src/design-system/icon-paths.ts
+index 344223d..b00de10 100644
+--- a/apps/desktop/src/design-system/icon-paths.ts
++++ b/apps/desktop/src/design-system/icon-paths.ts
+@@ -10,6 +10,7 @@ export const ICON_PATHS = {
+   tool: '<path d="M14.5 6.5a4 4 0 0 0-5.3 5.3L4 17l3 3 5.2-5.2a4 4 0 0 0 5.3-5.3l-2.5 2.5-2.5-.5-.5-2.5z"/>',
+   chat: '<path d="M4 5h16v11H9l-5 4z"/><path d="M8 9.5h8M8 12.5h5"/>',
+   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9 7 7M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>',
++  eyeOff: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path d="M4 20 20 4"/>',
+   pin: '<path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v7"/>',
+   min: '<path d="M5 12h14"/>',
+   restore: '<rect x="8" y="4" width="12" height="12" rx="2"/><path d="M16 16v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2"/>',
+diff --git a/apps/desktop/src/lib/lib.test.ts b/apps/desktop/src/lib/lib.test.ts
+index 2e1702f..f35cf3b 100644
+--- a/apps/desktop/src/lib/lib.test.ts
++++ b/apps/desktop/src/lib/lib.test.ts
+@@ -1,6 +1,8 @@
+ import { describe, expect, it } from "vitest";
+ import { faDigits } from "./fa";
+ import { ago, bytes, countryCode, daysLeft, elapsed, plainName, speed } from "./format";
++import { maskIp } from "./privacy";
++import { sparkPath } from "./spark";
+ import { NAV, shortcutAction, shortcutTarget } from "./nav";
+ 
+ const key = (code: string, mods: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {}) => ({
+@@ -273,3 +275,24 @@ describe("connection history", () => {
+     expect(historySummary([e(0, 1000), e(5000, 8000)])).toEqual({ count: 2, ms: 4000, bytes: 6 });
+   });
+ });
++
++describe("sparkPath", () => {
++  it("puts the newest sample at the right edge and the peak at the top", () => {
++    expect(sparkPath([0, 100], 3, 100, 40, 10)?.line).toBe("M50 40L100 0");
++    expect(sparkPath([0, 100], 3, 100, 40, 10)?.area).toBe("M50 40L100 0L100 40L50 40Z");
++  });
++  it("keeps idle traffic flat and old samples out", () => {
++    expect(sparkPath([5, 5], 2, 100, 40, 1000)?.line).toBe("M0 39.8L100 39.8");
++    expect(sparkPath([9999, 0, 10], 2, 100, 40, 10)?.line).toBe("M0 40L100 0");
++  });
++  it("draws nothing from a single sample", () => {
++    expect(sparkPath([1], 60, 100, 40, 1)).toBeNull();
++  });
++});
++
++describe("maskIp", () => {
++  it("leaves no digit of the address", () => {
++    expect(maskIp("203.0.113.7")).toBe("•••.•••.•••.•••");
++    expect(maskIp("2001:db8::1")).not.toMatch(/[0-9a-f]/);
++  });
++});
+diff --git a/apps/desktop/src/lib/privacy.test.tsx b/apps/desktop/src/lib/privacy.test.tsx
+new file mode 100644
+index 0000000..5027551
+--- /dev/null
++++ b/apps/desktop/src/lib/privacy.test.tsx
+@@ -0,0 +1,15 @@
++import { act, renderHook } from "@testing-library/react";
++import { expect, it } from "vitest";
++import { useHideIp } from "./privacy";
++
++it("hides on every page at once and remembers it", () => {
++  localStorage.clear();
++  const home = renderHook(() => useHideIp());
++  const leak = renderHook(() => useHideIp());
++  expect(home.result.current[0]).toBe(false);
++  act(() => home.result.current[1](true));
++  expect(leak.result.current[0]).toBe(true);
++  expect(renderHook(() => useHideIp()).result.current[0]).toBe(true);
++  act(() => leak.result.current[1](false));
++  expect(home.result.current[0]).toBe(false);
++});
+diff --git a/apps/desktop/src/lib/privacy.ts b/apps/desktop/src/lib/privacy.ts
+new file mode 100644
+index 0000000..5721f43
+--- /dev/null
++++ b/apps/desktop/src/lib/privacy.ts
+@@ -0,0 +1,42 @@
++import { useSyncExternalStore } from "react";
++
++/** «مخفی کردن IP»: before a screenshot or a shared screen. Kept on this computer only. */
++const KEY = "geekvpn.hideIp";
++const listeners = new Set<() => void>();
++
++function read(): boolean {
++  try {
++    return localStorage.getItem(KEY) === "1";
++  } catch {
++    return false;
++  }
++}
++
++function subscribe(f: () => void): () => void {
++  listeners.add(f);
++  // Another window (the tray panel) changed it.
++  window.addEventListener("storage", f);
++  return () => {
++    listeners.delete(f);
++    window.removeEventListener("storage", f);
++  };
++}
++
++function setHidden(on: boolean): void {
++  try {
++    if (on) localStorage.setItem(KEY, "1");
++    else localStorage.removeItem(KEY);
++  } catch {
++    return;
++  }
++  listeners.forEach((f) => f());
++}
++
++export function useHideIp(): [boolean, (on: boolean) => void] {
++  return [useSyncExternalStore(subscribe, read), setHidden];
++}
++
++/** Nothing of the address is left, only which kind it was. */
++export function maskIp(ip: string): string {
++  return ip.includes(":") ? "••••:••••:••••" : "•••.•••.•••.•••";
++}
+diff --git a/apps/desktop/src/lib/servers.ts b/apps/desktop/src/lib/servers.ts
+index a42b239..05676f3 100644
+--- a/apps/desktop/src/lib/servers.ts
++++ b/apps/desktop/src/lib/servers.ts
+@@ -295,6 +295,8 @@ export type ScanEvent =
+ export interface SpeedResult {
+   pingMs: number | null;
+   jitterMs: number | null;
++  /** The spread behind the median ping. */
++  quality: { minMs: number; maxMs: number; p95Ms: number; spikes: number; lost: number; sent: number } | null;
+   downloadMbps: number | null;
+   uploadMbps: number | null;
+   throughVpn: boolean;
+diff --git a/apps/desktop/src/lib/spark.ts b/apps/desktop/src/lib/spark.ts
+new file mode 100644
+index 0000000..22484f9
+--- /dev/null
++++ b/apps/desktop/src/lib/spark.ts
+@@ -0,0 +1,15 @@
++/**
++ * The outline of a speed history as SVG paths in a `w`×`h` box: the newest
++ * sample at the right edge, `slots` samples across, so a short history grows
++ * in from the right. The scale is the history's own peak, but never below
++ * `floor`: a few idle bytes must not look like a busy line.
++ */
++export function sparkPath(values: number[], slots: number, w: number, h: number, floor: number): { line: string; area: string } | null {
++  const v = values.slice(-slots);
++  if (v.length < 2 || slots < 2) return null;
++  const top = Math.max(floor, ...v);
++  const x = (i: number) => +((w * (slots - v.length + i)) / (slots - 1)).toFixed(1);
++  const y = (n: number) => +(h - (Math.max(0, n) / top) * h).toFixed(1);
++  const line = v.map((n, i) => `${i ? "L" : "M"}${x(i)} ${y(n)}`).join("");
++  return { line, area: `${line}L${w} ${h}L${x(0)} ${h}Z` };
++}
+diff --git a/apps/desktop/src/pages/Home.tsx b/apps/desktop/src/pages/Home.tsx
+index e360312..4f92387 100644
+--- a/apps/desktop/src/pages/Home.tsx
++++ b/apps/desktop/src/pages/Home.tsx
+@@ -7,7 +7,9 @@ import { useAuth } from "../lib/AuthContext";
+ import { faDigits } from "../lib/fa";
+ import { countryFa, daysLeft, elapsed, flagFor, flagOf, plainName, speed } from "../lib/format";
+ import { exitIp, system, type ExitIp } from "../lib/servers";
+-import { useTunnel } from "../lib/TunnelContext";
++import { maskIp, useHideIp } from "../lib/privacy";
++import { sparkPath } from "../lib/spark";
++import { HISTORY, useTunnel } from "../lib/TunnelContext";
+ import { ServerMark, ServerPanel } from "./ServerList";
+ import { countdown, timer, useAutoOff } from "../lib/timer";
+ 
+@@ -29,10 +31,26 @@ function greeting(hour: number): { fa: string; en: string } {
+   return { fa: "شب بخیر", en: "Good evening" };
+ }
+ 
+-/** One figure of the Down / Up / Ping strip. */
+-function Figure({ label, value, unit }: { label: string; value: string; unit?: string }) {
++/** Below this peak (bytes/s) the graph keeps its scale, so idle traffic stays flat. */
++const SPARK_FLOOR = 64 * 1024;
++
++/** The last minute of a speed, drawn behind its figure. */
++function Spark({ values }: { values: number[] }) {
++  const p = sparkPath(values, HISTORY, 100, 40, SPARK_FLOOR);
++  if (!p) return null;
++  return (
++    <svg aria-hidden="true" viewBox="0 -1 100 42" preserveAspectRatio="none" className="pointer-events-none absolute inset-x-0 bottom-0 -z-10 h-[70%] w-full">
++      <path d={p.area} fill="#FFFFFF" fillOpacity="0.06" />
++      <path d={p.line} fill="none" stroke="#FFFFFF" strokeOpacity="0.16" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
++    </svg>
++  );
++}
++
++/** One figure of the Down / Up / Ping strip, with its last minute if it has one. */
++function Figure({ label, value, unit, trend }: { label: string; value: string; unit?: string; trend?: number[] }) {
+   return (
+-    <div className="flex min-w-0 flex-1 flex-col gap-0.5 py-2.5">
++    <div className="relative isolate flex min-w-0 flex-1 flex-col gap-0.5 py-2.5">
++      {trend && <Spark values={trend} />}
+       <span className="micro text-[9px] tracking-[0.2em]">{label}</span>
+       <span dir="ltr" className="whitespace-nowrap text-right font-num text-xl font-medium">
+         {value}
+@@ -174,7 +192,8 @@ function AutoOff({ now }: { now: number }) {
+ 
+ export function Home() {
+   const { view: auth, showSignIn } = useAuth();
+-  const { view, state, stats, busy, toggle, disconnect } = useTunnel();
++  const { view, state, stats, history, busy, toggle, disconnect } = useTunnel();
++  const [hideIp, setHideIp] = useHideIp();
+   const on = state.status === "on";
+   const connecting = state.status === "connecting";
+   const failed = state.status === "failed";
+@@ -308,9 +327,9 @@ export function Home() {
+                 <div className="flex flex-col">
+                   <Hair />
+                   <div className="flex gap-3.5">
+-                    <Figure label="Down" value={on ? down.value : "—"} unit={on ? down.unit : undefined} />
++                    <Figure label="Down" value={on ? down.value : "—"} unit={on ? down.unit : undefined} trend={on ? history.map((h) => h.downBps) : undefined} />
+                     <Hair vertical />
+-                    <Figure label="Up" value={on ? up.value : "—"} unit={on ? up.unit : undefined} />
++                    <Figure label="Up" value={on ? up.value : "—"} unit={on ? up.unit : undefined} trend={on ? history.map((h) => h.upBps) : undefined} />
+                     <Hair vertical />
+                     <Figure label="Ping" value={on ? String(state.delayMs) : "—"} unit={on ? "ms" : undefined} />
+                   </div>
+@@ -353,8 +372,19 @@ export function Home() {
+                       title={live.exit?.country ? `IP خروجی · ${countryFa(live.exit.country)}` : "IP خروجی"}
+                       end={
+                         live.exit ? (
+-                          <span dir="ltr" className="font-num select-text">
+-                            {live.exit.ip}
++                          <span className="flex items-center gap-2">
++                            <button
++                              type="button"
++                              aria-label={hideIp ? "نمایش IP" : "مخفی کردن IP"}
++                              title={hideIp ? "نمایش IP" : "مخفی کردن IP"}
++                              className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-white/15"
++                              onClick={() => setHideIp(!hideIp)}
++                            >
++                              <Icon name={hideIp ? "eye" : "eyeOff"} size={16} />
++                            </button>
++                            <span dir="ltr" className="font-num select-text">
++                              {hideIp ? maskIp(live.exit.ip) : live.exit.ip}
++                            </span>
+                           </span>
+                         ) : live.failed ? (
+                           "پیدا نشد"
+diff --git a/apps/desktop/src/pages/LeakTest.tsx b/apps/desktop/src/pages/LeakTest.tsx
+index bec5fcb..08e4a98 100644
+--- a/apps/desktop/src/pages/LeakTest.tsx
++++ b/apps/desktop/src/pages/LeakTest.tsx
+@@ -1,9 +1,10 @@
+ import { useState } from "react";
+-import { Button } from "../design-system/controls";
++import { Button, IconButton } from "../design-system/controls";
+ import { CardTitle } from "../design-system/layout";
+ import { errorText } from "../lib/auth";
+ import { countryFa, flagFor } from "../lib/format";
+ import { leakTest, type LeakReport, type Verdict } from "../lib/leak";
++import { maskIp, useHideIp } from "../lib/privacy";
+ import { useTunnel } from "../lib/TunnelContext";
+ 
+ const TITLE = { ip: "IP", ipv6: "IPv6", dns: "DNS" } as const;
+@@ -14,11 +15,12 @@ const MARK: Record<Verdict, { text: string; tone: string }> = {
+ };
+ 
+ function Place({ ip, country }: { ip: string; country: string }) {
++  const [hidden] = useHideIp();
+   return (
+     <span className="flex items-center gap-2">
+       <span aria-hidden="true">{flagFor(country)}</span>
+       <span dir="ltr" className="font-num text-sm font-bold select-text">
+-        {ip}
++        {hidden ? maskIp(ip) : ip}
+       </span>
+       {country && <span className="text-[11px] text-ink-2">{countryFa(country)}</span>}
+     </span>
+@@ -31,6 +33,7 @@ export function LeakTest() {
+   const [report, setReport] = useState<LeakReport | null>(null);
+   const [error, setError] = useState<string | null>(null);
+   const [busy, setBusy] = useState(false);
++  const [hidden, setHidden] = useHideIp();
+   const on = state.status === "on";
+ 
+   const run = async () => {
+@@ -51,9 +54,12 @@ export function LeakTest() {
+         title="تست نشت IP و DNS"
+         subtitle="آیا همه‌چیز واقعاً از VPN می‌رود؟"
+         actions={
+-          <Button kind="white" icon="radar" height={40} disabled={!on || busy} onClick={() => void run()}>
+-            {busy ? "در حال تست… (تا ۲۰ ثانیه)" : "شروع تست"}
+-          </Button>
++          <span className="flex items-center gap-2">
++            <IconButton icon={hidden ? "eye" : "eyeOff"} label={hidden ? "نمایش IPها" : "مخفی کردن IPها"} size={40} onClick={() => setHidden(!hidden)} />
++            <Button kind="white" icon="radar" height={40} disabled={!on || busy} onClick={() => void run()}>
++              {busy ? "در حال تست… (تا ۲۰ ثانیه)" : "شروع تست"}
++            </Button>
++          </span>
+         }
+       />
+       {!on && <span className="text-[13px] text-ink-2">اول وصل شو؛ تست روی اتصال روشن انجام می‌شود.</span>}
+diff --git a/apps/desktop/src/pages/Tools.tsx b/apps/desktop/src/pages/Tools.tsx
+index 52400ad..50db942 100644
+--- a/apps/desktop/src/pages/Tools.tsx
++++ b/apps/desktop/src/pages/Tools.tsx
+@@ -340,7 +340,16 @@ function SpeedTest() {
+           {error}
+         </span>
+       )}
+-      <span className="text-[11px] leading-[1.8] text-ink-2">هر مرحله حداکثر ۱۰ ثانیه (دانلود تا ۵۰، آپلود تا ۲۰ مگابایت) از سرورهای Cloudflare.</span>
++      {/* The result takes the note's place: at the smallest window the card has no room to grow. */}
++      {result?.quality ? (
++        <span className="text-[11px] leading-[1.8] text-ink-2">
++          p95 پینگ: <b className="text-ink">{faDigits(result.quality.p95Ms)}</b> میلی‌ثانیه (۹۵٪ پینگ‌ها تا این حد)
++          <br />
++          جهش پینگ: <b className="text-ink">{faDigits(result.quality.spikes)}</b> بار از {faDigits(result.quality.sent - result.quality.lost)} پینگ
++        </span>
++      ) : (
++        <span className="text-[11px] leading-[1.8] text-ink-2">هر مرحله حداکثر ۱۰ ثانیه (دانلود تا ۵۰، آپلود تا ۲۰ مگابایت) از سرورهای Cloudflare.</span>
++      )}
+     </Card>
+   );
+ }
+diff --git a/crates/geek-api/src/client.rs b/crates/geek-api/src/client.rs
+index 1548f82..a24cbd2 100644
+--- a/crates/geek-api/src/client.rs
++++ b/crates/geek-api/src/client.rs
+@@ -30,6 +30,8 @@ pub struct ApiClient {
+     /// `socks` was not compiled or the data was corrupt — then sign-in is
+     /// direct-only.
+     bootstrap: Option<reqwest::Client>,
++    /// Subscription links on the normal route, with their own redirect rules.
++    subs: reqwest::Client,
+     base: Url,
+ }
+ 
+@@ -41,9 +43,11 @@ impl ApiClient {
+             .build()
+             .map_err(|e| ApiError::Network(e.to_string()))?;
+         let bootstrap = crate::bootstrap::build_bootstrap_client(user_agent);
++        let subs = subs_builder().user_agent(user_agent).build().map_err(|e| ApiError::Network(e.to_string()))?;
+         Ok(Self {
+             http,
+             bootstrap,
++            subs,
+             base,
+         })
+     }
+@@ -220,12 +224,12 @@ impl ApiClient {
+         if !matches!(parsed.scheme(), "https" | "http") {
+             return Err(ApiError::Decode("subscription url must be http(s)://".into()));
+         }
+-        let mut clients = vec![self.http.clone()];
+-        if let Ok(c) = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(10)).build() {
++        let mut clients = vec![self.subs.clone()];
++        if let Ok(c) = subs_builder().no_proxy().build() {
+             clients.push(c);
+         }
+         for p in via {
+-            if let Some(c) = reqwest::Proxy::all(p).ok().and_then(|p| reqwest::Client::builder().proxy(p).connect_timeout(Duration::from_secs(10)).build().ok()) {
++            if let Some(c) = reqwest::Proxy::all(p).ok().and_then(|p| subs_builder().proxy(p).build().ok()) {
+                 clients.push(c);
+             }
+         }
+@@ -302,10 +306,29 @@ async fn send<T: DeserializeOwned>(req: RequestBuilder, auth: Auth) -> Result<T,
+     })
+ }
+ 
++/// What every route to a subscription link shares. No `Referer`: it would
++/// hand the link, token included, to whoever it redirects to.
++fn subs_builder() -> reqwest::ClientBuilder {
++    reqwest::Client::builder()
++        .connect_timeout(Duration::from_secs(10))
++        .redirect(crate::redirect::policy())
++        .referer(false)
++}
++
+ /// One route of `fetch_subscription_meta`.
+ async fn fetch_one(client: reqwest::Client, url: String) -> Result<(String, crate::SubMeta), ApiError> {
+     const MAX: usize = 2 * 1024 * 1024;
+-    let mut resp = client.get(&url).timeout(REQUEST_TIMEOUT).send().await?;
++    let mut resp = client.get(&url).timeout(REQUEST_TIMEOUT).send().await.map_err(|e| {
++        if e.is_redirect() {
++            ApiError::Http {
++                status: e.status().map_or(302, |s| s.as_u16()),
++                title: "unsafe subscription redirect".into(),
++                message_fa: Some("لینک اشتراک به آدرس ناامنی هدایت می‌شود و باز نشد. از فروشنده لینک تازه بگیر.".into()),
++            }
++        } else {
++            e.into()
++        }
++    })?;
+     if !resp.status().is_success() {
+         return Err(ApiError::Http {
+             status: resp.status().as_u16(),
+@@ -334,3 +357,50 @@ async fn fetch_one(client: reqwest::Client, url: String) -> Result<(String, crat
+     }
+     Ok((body, meta))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use wiremock::matchers::path;
++    use wiremock::{Mock, MockServer, ResponseTemplate};
++
++    /// Names on the internet, answered by a mock standing in as the proxy.
++    async fn through(server: &MockServer, url: &str) -> Result<(String, crate::SubMeta), ApiError> {
++        let c = subs_builder().proxy(reqwest::Proxy::all(server.uri()).unwrap()).build().unwrap();
++        fetch_one(c, url.into()).await
++    }
++
++    async fn redirect(server: &MockServer, from: &str, to: &str) {
++        Mock::given(path(from)).respond_with(ResponseTemplate::new(302).insert_header("location", to)).mount(server).await;
++    }
++
++    #[tokio::test]
++    async fn a_moved_subscription_is_followed_without_telling_its_token() {
++        let server = MockServer::start().await;
++        redirect(&server, "/sub/TOKEN", "http://new.example/s").await;
++        Mock::given(path("/s")).respond_with(ResponseTemplate::new(200).set_body_string("vless://x")).mount(&server).await;
++        assert_eq!(through(&server, "http://old.example/sub/TOKEN").await.unwrap().0, "vless://x");
++        let asked = server.received_requests().await.unwrap();
++        assert_eq!(asked.len(), 2);
++        assert!(asked[1].headers.get("referer").is_none());
++    }
++
++    #[tokio::test]
++    async fn a_redirect_into_the_local_network_is_never_asked() {
++        let server = MockServer::start().await;
++        redirect(&server, "/sub", "http://192.168.1.1/reboot").await;
++        let e = through(&server, "http://a.example/sub").await.unwrap_err();
++        assert!(matches!(&e, ApiError::Http { title, .. } if title.contains("redirect")), "{e}");
++        assert!(!e.is_transient());
++        assert!(e.user_message().contains("ناامن"));
++        assert_eq!(server.received_requests().await.unwrap().len(), 1);
++    }
++
++    #[tokio::test]
++    async fn a_redirect_loop_ends() {
++        let server = MockServer::start().await;
++        redirect(&server, "/loop", "http://a.example/loop").await;
++        assert!(through(&server, "http://a.example/loop").await.is_err());
++        assert_eq!(server.received_requests().await.unwrap().len(), 6);
++    }
++}
+diff --git a/crates/geek-api/src/lib.rs b/crates/geek-api/src/lib.rs
+index ce25827..0c28414 100644
+--- a/crates/geek-api/src/lib.rs
++++ b/crates/geek-api/src/lib.rs
+@@ -9,6 +9,7 @@ mod client;
+ mod error;
+ mod login;
+ mod miniapp;
++mod redirect;
+ mod session;
+ mod submeta;
+ mod types;
+diff --git a/crates/geek-api/src/redirect.rs b/crates/geek-api/src/redirect.rs
+new file mode 100644
+index 0000000..b026e0c
+--- /dev/null
++++ b/crates/geek-api/src/redirect.rs
+@@ -0,0 +1,152 @@
++//! Where a subscription link may redirect to.
++//!
++//! The link itself is the secret (its token is in the URL), and whoever
++//! answers it can point the app anywhere. So a redirect may not drop https
++//! for http, may not lead from the internet into this machine or its local
++//! network, and there are at most five of them. A panel the customer runs on
++//! their own network may still redirect within it.
++//!
++//! Only addresses written in the URL are judged: a name that resolves to a
++//! private address is not caught here.
++//!
++//! The rules follow NexusTun's subscription service (GPL-3.0); this is a
++//! separate implementation.
++
++use std::net::{IpAddr, Ipv4Addr};
++
++use reqwest::redirect::Policy;
++use url::{Host, Url};
++
++const MAX_REDIRECTS: usize = 5;
++
++pub(crate) fn policy() -> Policy {
++    Policy::custom(|attempt| match check(attempt.previous(), attempt.url()) {
++        Ok(()) => attempt.follow(),
++        Err(why) => attempt.error(why),
++    })
++}
++
++/// `previous`: every URL asked so far, the customer's own link first.
++fn check(previous: &[Url], next: &Url) -> Result<(), &'static str> {
++    if previous.len() > MAX_REDIRECTS {
++        return Err("too many redirects");
++    }
++    match next.scheme() {
++        "https" => {}
++        "http" if previous.last().is_none_or(|p| p.scheme() == "http") => {}
++        "http" => return Err("redirect from https to http"),
++        _ => return Err("redirect to another scheme"),
++    }
++    if is_local(next) && !previous.first().is_some_and(is_local) {
++        return Err("redirect into the local network");
++    }
++    Ok(())
++}
++
++fn is_local(url: &Url) -> bool {
++    match url.host() {
++        Some(Host::Domain(d)) => {
++            let d = d.trim_end_matches('.');
++            d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local")
++        }
++        Some(Host::Ipv4(ip)) => is_local_ip(ip.into()),
++        Some(Host::Ipv6(ip)) => is_local_ip(ip.into()),
++        None => true,
++    }
++}
++
++fn is_local_ip(ip: IpAddr) -> bool {
++    match ip {
++        IpAddr::V4(ip) => {
++            let shared = ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]);
++            shared
++                || ip.octets()[0] == 0
++                || ip.is_private()
++                || ip.is_loopback()
++                || ip.is_link_local()
++                || ip.is_multicast()
++                || ip == Ipv4Addr::BROADCAST
++        }
++        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
++            Some(v4) => is_local_ip(v4.into()),
++            None => {
++                let head = ip.segments()[0];
++                // fc00::/7 (unique local) and fe80::/10 (link-local).
++                ip.is_loopback()
++                    || ip.is_unspecified()
++                    || ip.is_multicast()
++                    || head & 0xfe00 == 0xfc00
++                    || head & 0xffc0 == 0xfe80
++            }
++        },
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn go(from: &[&str], to: &str) -> Result<(), &'static str> {
++        let from: Vec<Url> = from.iter().map(|u| Url::parse(u).unwrap()).collect();
++        check(&from, &Url::parse(to).unwrap())
++    }
++
++    #[test]
++    fn ordinary_redirects_are_followed() {
++        assert_eq!(go(&["https://a.example/s"], "https://b.example/s"), Ok(()));
++        assert_eq!(go(&["http://a.example/s"], "https://a.example/s"), Ok(()));
++        assert_eq!(go(&["http://a.example/s"], "http://b.example/s"), Ok(()));
++        assert_eq!(go(&["https://a.example/s"], "https://104.16.1.1/s"), Ok(()));
++    }
++
++    #[test]
++    fn https_is_never_dropped() {
++        assert!(go(&["https://a.example/s"], "http://a.example/s").is_err());
++        assert!(go(
++            &["http://a.example/", "https://a.example/"],
++            "http://a.example/"
++        )
++        .is_err());
++        assert!(go(&["https://a.example/s"], "ftp://a.example/s").is_err());
++    }
++
++    #[test]
++    fn the_local_network_is_out_of_reach_from_outside() {
++        for to in [
++            "https://127.0.0.1/",
++            "https://10.10.34.35/",
++            "https://192.168.1.1/",
++            "https://172.16.0.1/",
++            "https://169.254.169.254/",
++            "https://100.64.0.1/",
++            "https://0.0.0.0/",
++            "https://localhost/",
++            "https://printer.local/",
++            "https://[::1]/",
++            "https://[fd00::1]/",
++            "https://[fe80::1]/",
++            "https://[::ffff:192.168.1.1]/",
++            "https://2130706433/",
++            "https://0x7f.1/",
++        ] {
++            assert!(go(&["https://a.example/s"], to).is_err(), "{to}");
++        }
++        // The first link decides, not a hop in between.
++        assert!(go(
++            &["https://a.example/", "https://b.example/"],
++            "https://10.0.0.1/"
++        )
++        .is_err());
++        // The customer's own panel at home.
++        assert_eq!(
++            go(&["http://192.168.1.10/s"], "http://192.168.1.10:8080/s"),
++            Ok(())
++        );
++    }
++
++    #[test]
++    fn five_redirects_and_no_more() {
++        assert_eq!(go(&["https://a.example/"; 5], "https://a.example/"), Ok(()));
++        assert!(go(&["https://a.example/"; 6], "https://a.example/").is_err());
++    }
++}
+diff --git a/crates/geek-config/src/endpoint.rs b/crates/geek-config/src/endpoint.rs
+new file mode 100644
+index 0000000..2cb7859
+--- /dev/null
++++ b/crates/geek-config/src/endpoint.rs
+@@ -0,0 +1,250 @@
++//! The server's own name, looked up before connecting, so a poisoned answer
++//! never becomes the address the core dials.
++//!
++//! Iran's filtering answers a blocked name with a private address
++//! (10.10.34.34-36), and so do some hijacked resolvers. The core, left to
++//! itself, takes the system resolver's word and dials it. Here the name is
++//! asked of foreign resolvers first, then domestic ones, each group at once,
++//! and only a public address counts; with none, the core resolves the name
++//! as before.
++//!
++//! The idea (and the tiers) come from NexusTun's `EndpointDns` (GPL-3.0);
++//! this is a separate implementation.
++
++use std::net::{IpAddr, Ipv4Addr};
++
++/// Asked first: their answers are not the local network's.
++pub const FOREIGN_RESOLVERS: [&str; 3] = ["8.8.8.8", "1.1.1.1", "9.9.9.9"];
++/// Asked when no foreign one gives a usable answer (an international link
++/// that drops UDP 53, or answers rewritten on the way): Shecan, Electro and
++/// TIC's public resolvers.
++pub const DOMESTIC_RESOLVERS: [&str; 6] = [
++    "178.22.122.100",
++    "185.51.200.2",
++    "78.157.42.100",
++    "78.157.42.101",
++    "217.218.127.127",
++    "217.218.155.155",
++];
++
++/// The name to look up for a server address, in ASCII (IDN names
++/// converted), or `None` when there is nothing to look up: an IP literal, a
++/// single label, a `.local` name, or not a host name at all.
++pub fn lookup_name(address: &str) -> Option<String> {
++    let a = address.trim().trim_end_matches('.');
++    if a.is_empty() || a.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
++        return None;
++    }
++    let ascii = match url::Host::parse(a).ok()? {
++        url::Host::Domain(d) => d,
++        _ => return None,
++    };
++    if !ascii.contains('.') || ascii.ends_with(".local") || ascii.len() > 253 {
++        return None;
++    }
++    ascii
++        .split('.')
++        .all(|l| !l.is_empty() && l.len() <= 63)
++        .then_some(ascii)
++}
++
++/// Whether an answer can be a server on the internet: not private, shared
++/// (CGNAT), loopback, link-local, multicast, reserved or unspecified.
++pub fn usable(ip: Ipv4Addr) -> bool {
++    !(crate::cdn::is_private(ip) || ip.is_multicast() || ip.is_broadcast() || ip.octets()[0] >= 224)
++}
++
++/// A recursive query for `name`'s A records.
++pub fn query(id: u16, name: &str) -> Option<Vec<u8>> {
++    let mut q = Vec::with_capacity(name.len() + 18);
++    q.extend_from_slice(&id.to_be_bytes());
++    // Recursion desired; one question.
++    q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
++    for label in name.split('.') {
++        let len = u8::try_from(label.len())
++            .ok()
++            .filter(|l| (1..=63).contains(l))?;
++        q.push(len);
++        q.extend_from_slice(label.as_bytes());
++    }
++    q.push(0);
++    // QTYPE A, QCLASS IN.
++    q.extend_from_slice(&[0, 1, 0, 1]);
++    Some(q)
++}
++
++/// Skips a (possibly compressed) name; the offset after it.
++fn skip_name(p: &[u8], mut i: usize) -> Option<usize> {
++    for _ in 0..128 {
++        let len = *p.get(i)?;
++        match len {
++            0 => return Some(i + 1),
++            l if l & 0xC0 == 0xC0 => return Some(i + 2).filter(|e| *e <= p.len()),
++            l if l & 0xC0 == 0 => i += 1 + usize::from(l),
++            _ => return None,
++        }
++    }
++    None
++}
++
++/// The A records in a reply to `query(id, …)`, or none if it is not one
++/// (another id, an error code, truncated, malformed).
++pub fn answers(id: u16, p: &[u8]) -> Vec<Ipv4Addr> {
++    let parse = || -> Option<Vec<Ipv4Addr>> {
++        if p.len() < 12
++            || u16::from_be_bytes([p[0], p[1]]) != id
++            || p[2] & 0x80 == 0
++            || p[3] & 0x0F != 0
++        {
++            return None;
++        }
++        let qd = u16::from_be_bytes([p[4], p[5]]);
++        let an = u16::from_be_bytes([p[6], p[7]]);
++        let mut i = 12;
++        for _ in 0..qd {
++            i = skip_name(p, i)? + 4;
++        }
++        let mut out = Vec::new();
++        for _ in 0..an {
++            i = skip_name(p, i)?;
++            let h = p.get(i..i + 10)?;
++            let (kind, class) = (
++                u16::from_be_bytes([h[0], h[1]]),
++                u16::from_be_bytes([h[2], h[3]]),
++            );
++            let len = usize::from(u16::from_be_bytes([h[8], h[9]]));
++            let data = p.get(i + 10..i + 10 + len)?;
++            if kind == 1 && class == 1 && len == 4 {
++                out.push(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
++            }
++            i += 10 + len;
++        }
++        Some(out)
++    };
++    parse().unwrap_or_default()
++}
++
++/// The first usable answer, if any.
++pub fn first_usable(addrs: &[Ipv4Addr]) -> Option<Ipv4Addr> {
++    addrs.iter().copied().find(|a| usable(*a))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn names_worth_looking_up() {
++        assert_eq!(
++            lookup_name("Server.Example.com."),
++            Some("server.example.com".into())
++        );
++        assert_eq!(
++            lookup_name("bücher.example"),
++            Some("xn--bcher-kva.example".into())
++        );
++        assert_eq!(lookup_name("1.2.3.4"), None);
++        assert_eq!(lookup_name("[2001:db8::1]"), None);
++        assert_eq!(lookup_name("localhost"), None);
++        assert_eq!(lookup_name("printer.local"), None);
++        assert_eq!(lookup_name(""), None);
++        assert_eq!(lookup_name("a..b"), None);
++        assert_eq!(lookup_name("bad name.com"), None);
++    }
++
++    #[test]
++    fn filtering_answers_are_not_servers() {
++        for bad in [
++            "10.10.34.35",
++            "10.10.34.36",
++            "192.168.1.1",
++            "172.20.0.1",
++            "100.64.1.1",
++            "127.0.0.1",
++            "169.254.1.1",
++            "0.0.0.0",
++            "224.0.0.1",
++            "255.255.255.255",
++            "240.0.0.1",
++        ] {
++            assert!(!usable(bad.parse().unwrap()), "{bad}");
++        }
++        for good in [
++            "104.16.1.1",
++            "8.8.8.8",
++            "5.160.0.1",
++            "172.32.0.1",
++            "100.128.0.1",
++        ] {
++            assert!(usable(good.parse().unwrap()), "{good}");
++        }
++        let poisoned: Vec<Ipv4Addr> = vec![
++            "10.10.34.35".parse().unwrap(),
++            "104.16.1.1".parse().unwrap(),
++        ];
++        assert_eq!(first_usable(&poisoned), Some("104.16.1.1".parse().unwrap()));
++        assert_eq!(first_usable(&poisoned[..1]), None);
++    }
++
++    /// A reply as a resolver sends it: the question echoed, then answers
++    /// whose names point back at it (compression), a CNAME among them.
++    fn reply(id: u16, rcode: u8, answers: &[(u16, &[u8])]) -> Vec<u8> {
++        let mut p = query(id, "a.example.com").unwrap();
++        p[2] = 0x81;
++        p[3] = 0x80 | rcode;
++        p[7] = answers.len() as u8;
++        for (kind, data) in answers {
++            p.extend_from_slice(&[0xC0, 12]);
++            p.extend_from_slice(&kind.to_be_bytes());
++            p.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
++            p.extend_from_slice(&(data.len() as u16).to_be_bytes());
++            p.extend_from_slice(data);
++        }
++        p
++    }
++
++    #[test]
++    fn reads_a_records_from_a_reply() {
++        let cname: &[u8] = &[3, b'c', b'd', b'n', 0xC0, 14];
++        let p = reply(
++            0x1234,
++            0,
++            &[(5, cname), (1, &[10, 10, 34, 35]), (1, &[104, 16, 1, 1])],
++        );
++        assert_eq!(
++            answers(0x1234, &p),
++            vec![Ipv4Addr::new(10, 10, 34, 35), Ipv4Addr::new(104, 16, 1, 1)]
++        );
++    }
++
++    #[test]
++    fn refuses_what_is_not_our_answer() {
++        let p = reply(7, 0, &[(1, &[1, 2, 3, 4])]);
++        assert!(answers(8, &p).is_empty(), "another id");
++        assert!(
++            answers(7, &reply(7, 3, &[(1, &[1, 2, 3, 4])])).is_empty(),
++            "NXDOMAIN"
++        );
++        assert!(answers(7, &p[..p.len() - 2]).is_empty(), "truncated");
++        assert!(
++            answers(7, &query(7, "a.example.com").unwrap()).is_empty(),
++            "a query, not a reply"
++        );
++        assert!(answers(7, &[0xFF; 40]).is_empty(), "garbage");
++        // A pointer loop must not hang.
++        let mut l = reply(7, 0, &[]);
++        l[7] = 1;
++        l.extend_from_slice(&[0xC0, (l.len()) as u8]);
++        assert!(answers(7, &l).is_empty());
++    }
++
++    #[test]
++    fn builds_a_query() {
++        let q = query(0xBEEF, "a.bc").unwrap();
++        assert_eq!(
++            q,
++            [0xBE, 0xEF, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 2, b'b', b'c', 0, 0, 1, 0, 1]
++        );
++        assert!(query(1, &format!("{}.com", "x".repeat(64))).is_none());
++    }
++}
+diff --git a/crates/geek-config/src/lib.rs b/crates/geek-config/src/lib.rs
+index 5a25605..09be442 100644
+--- a/crates/geek-config/src/lib.rs
++++ b/crates/geek-config/src/lib.rs
+@@ -3,6 +3,7 @@
+ //! rule here is unit-tested.
+ 
+ mod cdn;
++pub mod endpoint;
+ mod geo;
+ mod import;
+ mod link;
+diff --git a/crates/geek-config/src/link.rs b/crates/geek-config/src/link.rs
+index 385833b..7d2bd01 100644
+--- a/crates/geek-config/src/link.rs
++++ b/crates/geek-config/src/link.rs
+@@ -205,16 +205,34 @@ impl Server {
+             "tag": tag,
+             "protocol": protocol,
+             "settings": settings,
+-            "streamSettings": self.stream_settings(),
++            "streamSettings": self.stream_settings(address_override.is_some_and(|a| a != self.address)),
+         })
+     }
+ 
+-    fn stream_settings(&self) -> Value {
++    /// The name the server expects in Host (and gRPC's authority): the
++    /// link's host, else its SNI, else its own address when that is a name.
++    /// With the address swapped for an IP, the core would otherwise send
++    /// the IP, which a CDN or a virtual host refuses.
++    fn authority(&self) -> String {
++        [&self.host, &self.sni, &self.address]
++            .into_iter()
++            .find(|v| !v.is_empty())
++            .filter(|v| v.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err())
++            .cloned()
++            .unwrap_or_default()
++    }
++
++    /// `overridden`: the outbound dials another address than the link's.
++    fn stream_settings(&self, overridden: bool) -> Value {
+         let p = &self.params;
+         let mut s = serde_json::Map::new();
+         s.insert("network".into(), Value::from(self.network.as_str()));
+         s.insert("security".into(), Value::from(self.security.as_str()));
+-        let host = if self.host.is_empty() { self.sni.clone() } else { self.host.clone() };
++        let host = match (self.host.is_empty(), self.sni.is_empty()) {
++            (false, _) => self.host.clone(),
++            (true, false) => self.sni.clone(),
++            (true, true) => self.authority(),
++        };
+         match self.network.as_str() {
+             "ws" => {
+                 s.insert("wsSettings".into(), serde_json::json!({ "path": or_slash(&self.path), "host": host }));
+@@ -232,7 +250,14 @@ impl Server {
+             "grpc" => {
+                 s.insert(
+                     "grpcSettings".into(),
+-                    serde_json::json!({ "serviceName": p.service_name, "multiMode": p.mode == "multi" }),
++                    {
++                        let mut g = serde_json::json!({ "serviceName": p.service_name, "multiMode": p.mode == "multi" });
++                        let authority = self.authority();
++                        if overridden && !authority.is_empty() {
++                            g["authority"] = Value::from(authority);
++                        }
++                        g
++                    },
+                 );
+             }
+             "tcp" if p.header_type == "http" => {
+diff --git a/crates/geek-config/src/tests.rs b/crates/geek-config/src/tests.rs
+index bcaa3b4..4609757 100644
+--- a/crates/geek-config/src/tests.rs
++++ b/crates/geek-config/src/tests.rs
+@@ -455,3 +455,22 @@ fn ads_list_is_in_the_shipped_geo_file() {
+     let ads = crate::site_rules(&file, "category-ads-all").unwrap();
+     assert!(ads.domain_suffix.len() + ads.domain.len() > 100);
+ }
++
++#[test]
++fn an_ip_override_keeps_the_name_in_host_and_authority() {
++    // No host, no sni, no TLS: only the address names the server.
++    let ws = Server::parse("vless://11111111-2222-3333-4444-555555555555@cdn.example.com:80?type=ws&path=%2Fw#ws").unwrap();
++    let o = ws.outbound("proxy", Some("104.16.1.1"));
++    assert_eq!(o["settings"]["vnext"][0]["address"], "104.16.1.1");
++    assert_eq!(o["streamSettings"]["wsSettings"]["host"], "cdn.example.com");
++    // gRPC: authority only when the address was swapped.
++    let g = Server::parse("vless://11111111-2222-3333-4444-555555555555@g.example.com:443?type=grpc&security=tls&serviceName=svc&sni=front.example.com#g").unwrap();
++    assert_eq!(g.outbound("proxy", Some("104.16.1.1"))["streamSettings"]["grpcSettings"]["authority"], "front.example.com");
++    assert!(g.outbound("proxy", None)["streamSettings"]["grpcSettings"].get("authority").is_none());
++    // A link that is already an IP has no name to keep.
++    let ip = Server::parse("vless://11111111-2222-3333-4444-555555555555@5.6.7.8:80?type=ws#ip").unwrap();
++    assert_eq!(ip.outbound("proxy", Some("5.6.7.8"))["streamSettings"]["wsSettings"]["host"], "");
++    // An explicit host still wins.
++    let h = Server::parse("vless://11111111-2222-3333-4444-555555555555@a.example.com:80?type=ws&host=b.example.com#h").unwrap();
++    assert_eq!(h.outbound("proxy", Some("1.2.3.4"))["streamSettings"]["wsSettings"]["host"], "b.example.com");
++}
+diff --git a/crates/geek-netplat/src/lib.rs b/crates/geek-netplat/src/lib.rs
+index 9424f30..a99b9c0 100644
+--- a/crates/geek-netplat/src/lib.rs
++++ b/crates/geek-netplat/src/lib.rs
+@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
+ 
+ mod proxy;
+ 
+-pub use proxy::{apply_system_proxy, restore_system_proxy, Snapshot};
++pub use proxy::{apply_system_proxy, apply_system_proxy_journaled, restore_system_proxy, ProxyJournal, Snapshot};
+ 
+ /// Where the system proxy should point.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/crates/geek-netplat/src/proxy.rs b/crates/geek-netplat/src/proxy.rs
+index 78e2853..0655316 100644
+--- a/crates/geek-netplat/src/proxy.rs
++++ b/crates/geek-netplat/src/proxy.rs
+@@ -31,8 +31,18 @@ pub struct MacService {
+ }
+ 
+ /// Points the system proxy at GeekVPN's local ports and returns what was there.
++/// A change that fails half-way is undone before the error is returned.
+ pub fn apply_system_proxy(spec: &ProxySpec) -> Result<Snapshot, NetError> {
+-    imp::apply(spec)
++    apply_with(&System, spec, None)
++}
++
++/// As [`apply_system_proxy`], but what was there is on disk in `journal`
++/// before anything changes, so a crash at any point can be undone on the
++/// next start. A journal already on disk is the user's own settings from an
++/// earlier run that was never undone: it is kept, and returned, rather than
++/// replaced by a reading that may already be GeekVPN's.
++pub fn apply_system_proxy_journaled(spec: &ProxySpec, journal: &ProxyJournal) -> Result<Snapshot, NetError> {
++    apply_with(&System, spec, Some(journal))
+ }
+ 
+ /// Puts back what `apply_system_proxy` replaced.
+@@ -40,6 +50,113 @@ pub fn restore_system_proxy(snapshot: &Snapshot) -> Result<(), NetError> {
+     imp::restore(snapshot)
+ }
+ 
++/// One platform's proxy settings: read, change, put back.
++trait Backend {
++    fn read(&self, spec: &ProxySpec) -> Result<Snapshot, NetError>;
++    fn write(&self, spec: &ProxySpec, before: &Snapshot) -> Result<(), NetError>;
++    fn restore(&self, snapshot: &Snapshot) -> Result<(), NetError>;
++}
++
++struct System;
++
++impl Backend for System {
++    fn read(&self, spec: &ProxySpec) -> Result<Snapshot, NetError> {
++        imp::read(spec)
++    }
++    fn write(&self, spec: &ProxySpec, before: &Snapshot) -> Result<(), NetError> {
++        imp::write(spec, before)
++    }
++    fn restore(&self, snapshot: &Snapshot) -> Result<(), NetError> {
++        imp::restore(snapshot)
++    }
++}
++
++fn apply_with(b: &dyn Backend, spec: &ProxySpec, journal: Option<&ProxyJournal>) -> Result<Snapshot, NetError> {
++    let read = b.read(spec)?;
++    let original = match journal {
++        Some(j) => j.keep(&read)?,
++        None => read.clone(),
++    };
++    if let Err(e) = b.write(spec, &read) {
++        // Half-applied: put back the user's settings now, not at next start.
++        if b.restore(&original).is_ok() {
++            if let Some(j) = journal {
++                j.clear();
++            }
++        }
++        return Err(e);
++    }
++    Ok(original)
++}
++
++/// The user's proxy settings on disk while GeekVPN has changed them.
++pub struct ProxyJournal(std::path::PathBuf);
++
++impl ProxyJournal {
++    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
++        Self(path.into())
++    }
++
++    /// The saved settings, if a run left some (an unreadable file reads as
++    /// none, since nothing can be restored from it).
++    pub fn load(&self) -> Option<Snapshot> {
++        std::fs::read(&self.0).ok().and_then(|b| serde_json::from_slice(&b).ok())
++    }
++
++    /// Saves `snapshot` unless settings are already saved; what is saved
++    /// either way comes back.
++    fn keep(&self, snapshot: &Snapshot) -> Result<Snapshot, NetError> {
++        if let Some(old) = self.load() {
++            return Ok(old);
++        }
++        self.write(snapshot)?;
++        Ok(snapshot.clone())
++    }
++
++    /// Atomic: a temporary file, flushed to disk, then renamed over the
++    /// journal, readable by the user only. A power cut leaves the old file
++    /// or the new one, never half of one.
++    fn write(&self, snapshot: &Snapshot) -> Result<(), NetError> {
++        use std::io::Write;
++        let fail = |e: std::io::Error| NetError::Failed(format!("proxy journal: {e}"));
++        if let Some(dir) = self.0.parent() {
++            std::fs::create_dir_all(dir).map_err(fail)?;
++        }
++        let tmp = self.0.with_extension("tmp");
++        let bytes = serde_json::to_vec(snapshot).map_err(|e| NetError::Failed(e.to_string()))?;
++        let mut opts = std::fs::OpenOptions::new();
++        opts.write(true).create(true).truncate(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            opts.mode(0o600);
++        }
++        let mut f = opts.open(&tmp).map_err(fail)?;
++        f.write_all(&bytes).map_err(fail)?;
++        f.sync_all().map_err(fail)?;
++        drop(f);
++        std::fs::rename(&tmp, &self.0).map_err(fail)
++    }
++
++    /// The settings were put back: nothing left to undo.
++    pub fn clear(&self) {
++        let _ = std::fs::remove_file(&self.0);
++    }
++
++    /// Puts back saved settings, if any. The journal goes only once that
++    /// worked, so a failure is tried again at the next start. Ok(false):
++    /// there was nothing to do.
++    pub fn restore(&self) -> Result<bool, NetError> {
++        let Some(s) = self.load() else {
++            self.clear();
++            return Ok(false);
++        };
++        restore_system_proxy(&s)?;
++        self.clear();
++        Ok(true)
++    }
++}
++
+ #[cfg(any(target_os = "linux", test))]
+ pub(crate) mod linux_values {
+     use crate::{ProxySpec, BYPASS};
+@@ -103,40 +220,51 @@ mod imp {
+         run("gsettings", &["list-keys", "org.gnome.system.proxy"]).is_ok()
+     }
+ 
+-    pub fn apply(spec: &ProxySpec) -> Result<Snapshot, NetError> {
++    pub fn read(spec: &ProxySpec) -> Result<Snapshot, NetError> {
+         if desktop().contains("KDE") {
+             if let Some(tool) = kde_tool() {
+                 let read = tool.replace("write", "read");
+-                let values = linux_values::kde(spec);
+-                let before = values
++                let before = linux_values::kde(spec)
+                     .iter()
+                     .map(|(k, _)| {
+                         let v = run(&read, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", k]).ok();
+                         (k.clone(), v.filter(|s| !s.is_empty()))
+                     })
+                     .collect();
+-                for (k, v) in &values {
+-                    run(tool, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", k, v])?;
+-                }
+-                kde_notify();
+                 return Ok(Snapshot::Kde { tool: tool.into(), values: before });
+             }
+         }
+         if has_gnome_schema() {
+-            let values = linux_values::gnome(spec);
+-            let before = values
++            let before = linux_values::gnome(spec)
+                 .iter()
+                 .map(|(s, k, _)| Ok((s.clone(), k.clone(), run("gsettings", &["get", s, k])?)))
+                 .collect::<Result<Vec<_>, NetError>>()?;
+-            // Mode last: the ports must be right before anything uses them.
+-            for (s, k, v) in values.iter().rev() {
+-                run("gsettings", &["set", s, k, v])?;
+-            }
+             return Ok(Snapshot::Gnome { values: before });
+         }
+         Err(NetError::Unsupported)
+     }
+ 
++    /// Changes the backend `before` was read from.
++    pub fn write(spec: &ProxySpec, before: &Snapshot) -> Result<(), NetError> {
++        match before {
++            Snapshot::Kde { tool, .. } => {
++                for (k, v) in &linux_values::kde(spec) {
++                    run(tool, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", k, v])?;
++                }
++                kde_notify();
++                Ok(())
++            }
++            Snapshot::Gnome { .. } => {
++                // Mode last: the ports must be right before anything uses them.
++                for (s, k, v) in linux_values::gnome(spec).iter().rev() {
++                    run("gsettings", &["set", s, k, v])?;
++                }
++                Ok(())
++            }
++            _ => Err(NetError::Unsupported),
++        }
++    }
++
+     pub fn restore(snapshot: &Snapshot) -> Result<(), NetError> {
+         match snapshot {
+             Snapshot::Gnome { values } => {
+@@ -195,8 +323,8 @@ mod imp {
+         }
+     }
+ 
+-    pub fn apply(spec: &ProxySpec) -> Result<Snapshot, NetError> {
+-        let k = key(true)?;
++    pub fn read(_: &ProxySpec) -> Result<Snapshot, NetError> {
++        let k = key(false)?;
+         let mut before = Vec::new();
+         for name in DWORDS {
+             before.push((name.to_string(), k.get_value::<u32, _>(name).ok().map(RegValue::Dword)));
+@@ -204,6 +332,11 @@ mod imp {
+         for name in STRINGS {
+             before.push((name.to_string(), k.get_value::<String, _>(name).ok().map(RegValue::Str)));
+         }
++        Ok(Snapshot::Windows { values: before })
++    }
++
++    pub fn write(spec: &ProxySpec, _: &Snapshot) -> Result<(), NetError> {
++        let k = key(true)?;
+         let server = format!(
+             "http={h}:{p};https={h}:{p};socks={h}:{s}",
+             h = ProxySpec::HOST,
+@@ -218,7 +351,7 @@ mod imp {
+         let _ = k.delete_value("AutoConfigURL");
+         k.set_value("ProxyEnable", &1u32).map_err(err)?;
+         notify();
+-        Ok(Snapshot::Windows { values: before })
++        Ok(())
+     }
+ 
+     pub fn restore(snapshot: &Snapshot) -> Result<(), NetError> {
+@@ -266,7 +399,7 @@ mod imp {
+             .collect())
+     }
+ 
+-    fn read(service: &str, kind: &str) -> (bool, String, String) {
++    fn read_one(service: &str, kind: &str) -> (bool, String, String) {
+         let text = ns(&[&format!("-get{kind}"), service]).unwrap_or_default();
+         let field = |k: &str| {
+             text.lines()
+@@ -276,13 +409,13 @@ mod imp {
+         (field("Enabled:") == "Yes", field("Server:"), field("Port:"))
+     }
+ 
+-    pub fn apply(spec: &ProxySpec) -> Result<Snapshot, NetError> {
++    pub fn read(_: &ProxySpec) -> Result<Snapshot, NetError> {
+         let mut saved = Vec::new();
+         for s in services()? {
+             let proxies = KINDS
+                 .iter()
+                 .map(|k| {
+-                    let (on, host, port) = read(&s, k);
++                    let (on, host, port) = read_one(&s, k);
+                     (k.to_string(), on, host, port)
+                 })
+                 .collect();
+@@ -293,18 +426,26 @@ mod imp {
+                 .filter(|l| !l.is_empty() && !l.starts_with("There aren't"))
+                 .map(String::from)
+                 .collect();
+-            saved.push(MacService { name: s.clone(), proxies, bypass });
++            saved.push(MacService { name: s, proxies, bypass });
++        }
++        Ok(Snapshot::Macos { services: saved })
++    }
+ 
++    /// Every service `before` saved, so a restore puts back all it changed.
++    pub fn write(spec: &ProxySpec, before: &Snapshot) -> Result<(), NetError> {
++        let Snapshot::Macos { services } = before else { return Err(NetError::Unsupported) };
++        for svc in services {
++            let s = &svc.name;
+             let http = spec.http_port.to_string();
+             let socks = spec.socks_port.to_string();
+-            ns(&["-setwebproxy", &s, ProxySpec::HOST, &http])?;
+-            ns(&["-setsecurewebproxy", &s, ProxySpec::HOST, &http])?;
+-            ns(&["-setsocksfirewallproxy", &s, ProxySpec::HOST, &socks])?;
++            ns(&["-setwebproxy", s, ProxySpec::HOST, &http])?;
++            ns(&["-setsecurewebproxy", s, ProxySpec::HOST, &http])?;
++            ns(&["-setsocksfirewallproxy", s, ProxySpec::HOST, &socks])?;
+             let mut args = vec!["-setproxybypassdomains", s.as_str()];
+             args.extend(BYPASS.iter().copied());
+             ns(&args)?;
+         }
+-        Ok(Snapshot::Macos { services: saved })
++        Ok(())
+     }
+ 
+     pub fn restore(snapshot: &Snapshot) -> Result<(), NetError> {
+@@ -333,7 +474,10 @@ mod imp {
+ mod imp {
+     use super::Snapshot;
+     use crate::{NetError, ProxySpec};
+-    pub fn apply(_: &ProxySpec) -> Result<Snapshot, NetError> {
++    pub fn read(_: &ProxySpec) -> Result<Snapshot, NetError> {
++        Err(NetError::Unsupported)
++    }
++    pub fn write(_: &ProxySpec, _: &Snapshot) -> Result<(), NetError> {
+         Err(NetError::Unsupported)
+     }
+     pub fn restore(_: &Snapshot) -> Result<(), NetError> {
+@@ -364,6 +508,126 @@ mod tests {
+         assert_eq!(get("socksProxy"), "socks://127.0.0.1 10808");
+     }
+ 
++    use std::cell::RefCell;
++
++    /// A proxy setting in memory: "user" until written, then "geek".
++    struct Fake {
++        now: RefCell<String>,
++        fail_write: bool,
++        fail_restore: bool,
++        /// What `now` looked like when the journal was read during write.
++        journal_at_write: RefCell<Option<Option<Snapshot>>>,
++        journal: Option<std::path::PathBuf>,
++    }
++
++    fn snap(v: &str) -> Snapshot {
++        Snapshot::Windows { values: vec![("ProxyServer".into(), Some(RegValue::Str(v.into())))] }
++    }
++
++    impl Fake {
++        fn new(now: &str) -> Self {
++            Fake { now: RefCell::new(now.into()), fail_write: false, fail_restore: false, journal_at_write: RefCell::new(None), journal: None }
++        }
++    }
++
++    impl Backend for Fake {
++        fn read(&self, _: &ProxySpec) -> Result<Snapshot, NetError> {
++            Ok(snap(&self.now.borrow()))
++        }
++        fn write(&self, _: &ProxySpec, _: &Snapshot) -> Result<(), NetError> {
++            *self.journal_at_write.borrow_mut() = Some(self.journal.as_ref().map(|p| ProxyJournal::new(p).load()).unwrap_or(None));
++            // Half of the change lands, then it fails.
++            *self.now.borrow_mut() = "geek".into();
++            if self.fail_write {
++                return Err(NetError::Failed("half-way".into()));
++            }
++            Ok(())
++        }
++        fn restore(&self, s: &Snapshot) -> Result<(), NetError> {
++            if self.fail_restore {
++                return Err(NetError::Failed("restore".into()));
++            }
++            let Snapshot::Windows { values } = s else { unreachable!() };
++            let Some(RegValue::Str(v)) = &values[0].1 else { unreachable!() };
++            *self.now.borrow_mut() = v.clone();
++            Ok(())
++        }
++    }
++
++    fn temp_journal(name: &str) -> std::path::PathBuf {
++        let dir = std::env::temp_dir().join(format!("geek-netplat-{}-{name}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        dir.join("proxy-snapshot.json")
++    }
++
++    const SPEC: ProxySpec = ProxySpec { http_port: 10809, socks_port: 10808 };
++
++    #[test]
++    fn the_journal_is_on_disk_before_anything_changes() {
++        let path = temp_journal("before");
++        let mut b = Fake::new("user");
++        b.journal = Some(path.clone());
++        let j = ProxyJournal::new(&path);
++        assert_eq!(apply_with(&b, &SPEC, Some(&j)).unwrap(), snap("user"));
++        assert_eq!(*b.journal_at_write.borrow(), Some(Some(snap("user"))));
++        assert_eq!(j.load(), Some(snap("user")));
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
++        }
++        assert!(!path.with_extension("tmp").exists());
++    }
++
++    #[test]
++    fn a_change_that_fails_half_way_is_undone_and_forgotten() {
++        let path = temp_journal("halfway");
++        let mut b = Fake::new("user");
++        b.fail_write = true;
++        let j = ProxyJournal::new(&path);
++        assert!(apply_with(&b, &SPEC, Some(&j)).is_err());
++        assert_eq!(*b.now.borrow(), "user");
++        assert_eq!(j.load(), None);
++        // Without a journal too.
++        let mut b = Fake::new("user");
++        b.fail_write = true;
++        assert!(apply_with(&b, &SPEC, None).is_err());
++        assert_eq!(*b.now.borrow(), "user");
++    }
++
++    #[test]
++    fn an_undo_that_fails_keeps_the_journal_for_the_next_start() {
++        let path = temp_journal("undo");
++        let mut b = Fake::new("user");
++        b.fail_write = true;
++        b.fail_restore = true;
++        let j = ProxyJournal::new(&path);
++        assert!(apply_with(&b, &SPEC, Some(&j)).is_err());
++        assert_eq!(j.load(), Some(snap("user")));
++    }
++
++    #[test]
++    fn the_first_snapshot_wins_over_geekvpns_own_settings() {
++        // A crashed run left the user's settings saved and GeekVPN's live.
++        let path = temp_journal("first");
++        let j = ProxyJournal::new(&path);
++        j.write(&snap("user")).unwrap();
++        let b = Fake::new("geek");
++        assert_eq!(apply_with(&b, &SPEC, Some(&j)).unwrap(), snap("user"));
++        assert_eq!(j.load(), Some(snap("user")));
++    }
++
++    #[test]
++    fn a_broken_journal_is_not_restored_and_is_replaced() {
++        let path = temp_journal("broken");
++        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++        std::fs::write(&path, b"{half").unwrap();
++        let j = ProxyJournal::new(&path);
++        assert_eq!(j.load(), None);
++        assert!(!j.restore().unwrap());
++        assert!(!path.exists());
++    }
++
+     #[test]
+     fn snapshots_survive_the_disk() {
+         let s = Snapshot::Windows { values: vec![("ProxyEnable".into(), Some(RegValue::Dword(0))), ("AutoConfigURL".into(), None)] };
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 3e42d25..e1f6c7f 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -118,6 +118,13 @@ trait NetworkMonitor { fn current(&self) -> NetworkId; fn subscribe(&self) -> Re
+ ### بازیابی بعد از کرش
+ helper یک فایل state (`/var/lib/geekvpn/state.json`، `%ProgramData%\GeekVPN\state.json`) نگه می‌دارد: پروکسی قبلی، وضعیت Kill Switch، PID‌ها. در شروع، اگر state کثیف باشد: پروکسی قبلی برمی‌گردد، و Kill Switch **فقط اگر کاربر حالت «سخت‌گیر» را زده باشد** فعال می‌ماند؛ وگرنه آزاد می‌شود تا اینترنت کاربر بعد از کرش قفل نماند.
+ 
++پروکسی سیستم (حالت پروکسی) در خود اپ ژورنال می‌شود (`proxy-snapshot.json` در پوشه‌ی داده‌ی اپ، `geek-netplat::ProxyJournal`):
++- تنظیم کاربر **قبل از** هر تغییر خوانده و اتمیک ذخیره می‌شود (فایل موقت، fsync، rename، مجوز 0600).
++- اگر تغییر وسط کار خطا بدهد، همان لحظه برمی‌گردد.
++- ژورنالی که از اجرای قبلی مانده جایگزین نمی‌شود («اولین اسنپ‌شات برنده»)، چون خواندن فعلی ممکن است تنظیم خود GeekVPN باشد.
++- ژورنال فقط بعد از بازگردانی موفق پاک می‌شود. بازگردانی ناموفق در شروع بعدی دوباره امتحان می‌شود.
++- محدودیت: روی ویندوز `AutoDetect` و `DefaultConnectionSettings` در اسنپ‌شات نیستند.
++
+ ---
+ 
+ ## ۴. قرارداد با بک‌اند
+@@ -312,7 +319,8 @@ GeekVPN-Desktop/
+   - `test.delay`: تست تأخیر واقعی موازی، مثل v2rayNG
+   - `scan.*`: اسکنر
+ 
+-  ساخت با `scripts/build-geekcore.sh` انجام می‌شود و داده‌ی geo با `scripts/fetch-geo.sh`، از همان منبع اندروید.
++  ساخت با `scripts/build-geekcore.sh` انجام می‌شود و داده‌ی geo با `scripts/fetch-geo.sh`، از همان منبع اندروید. نسخه و sha256 هر سه فایل در `scripts/geo.lock.json` پین است و فایلی که نخواند (یا هش نداشته باشد) ساخت را متوقف می‌کند. `--update-lock` به تازه‌ترین نسخه می‌رود و آن را با checksum منتشرشده‌ی خود منبع می‌سنجد.
++- **ریدایرکت لینک اشتراک** (`crates/geek-api/src/redirect.rs`): حداکثر ۵ بار. از https به http و از اینترنت به آدرس محلی یا خصوصی دنبال نمی‌شود، و `Referer` (که توکن لینک را لو می‌دهد) فرستاده نمی‌شود. پنلی که خودش در شبکه‌ی محلی است می‌تواند داخل همان شبکه ریدایرکت کند. نامی که به IP خصوصی resolve شود اینجا گرفته نمی‌شود.
+ - **`crates/geek-config`**: لینک‌های vless، vmess، trojan و ss (با همان نام فیلدهای v2rayN و v2rayNG) و اشتراک base64 را به کانفیگ Xray تبدیل می‌کند. مسیر «هوشمند» قانون‌به‌قانون همان preset `WHITE_IRAN` در v2rayNG است. `domainStrategy: AsIs` است تا انتخاب مسیر هیچ درخواست DNS محلی نسازد.
+ - **`crates/geek-core`**: سوپروایزر geekcore. هر فراخوانی timeout دارد. اگر هسته کرش کند، درخواست‌های در جریان فوراً با آخرین خط‌های لاگ fail می‌شوند و رویداد `core.exited` فرستاده می‌شود.
+ - **`crates/geek-netplat`**: پروکسی سیستم.
+@@ -344,6 +352,12 @@ GeekVPN-Desktop/
+   - sing-box تصمیم مسیر را می‌گیرد: ایران مستقیم، شبکه‌ی محلی مستقیم، و تونل برنامه‌ای.
+   - اتصال‌های خود geekcore با قانون `process_path` مستقیم می‌روند تا تونل خودش را تغذیه نکند.
+   - DNS از داخل تونل حل می‌شود (DoH روی 1.1.1.1). دامنه‌های ایران و DNS خود geekcore از resolver محلی می‌روند.
++- **آدرس خود سرور** (هر دو حالت، `endpoint.rs`): قبل از تست و اتصال، نام سرور اول از resolverهای خارجی (8.8.8.8، 1.1.1.1، 9.9.9.9) و بعد از داخلی‌ها پرسیده می‌شود. هر گروه هم‌زمان پرسیده می‌شود و ۱.۵ ثانیه وقت دارد. جواب خصوصی، CGNAT، loopback یا multicast (مثل 10.10.34.x فیلترینگ) پذیرفته نمی‌شود.
++  - IP عمومی به‌دست‌آمده آدرسِ dial می‌شود. SNI و Host (و authority در gRPC) همان نام می‌مانند.
++  - مسیر bypass حالت TUN هم همین IP را می‌گیرد.
++  - اگر هیچ جواب قابل‌استفاده‌ای نیاید، مثل قبل خود هسته نام را resolve می‌کند.
++  - کش: ۳۰ دقیقه، جواب منفی ۲ دقیقه.
++- **پورت محلی**: اگر 10808 یا 10809 دست برنامه‌ی دیگری باشد، اتصال روی پورت آزاد دیگری بالا می‌آید، تنظیم عوض نمی‌شود، و یادداشت وضعیتِ «وصل» پورت‌های این نشست را می‌گوید.
+ - **فهرست ایران یکی است**: sing-box 1.12+ فایل‌های geo ایکس‌ری را نمی‌خواند. اپ `geoip:ir` و `geosite:category-ir` را از همان `geoip.dat` و `geosite.dat` که همراه دارد بیرون می‌کشد (پارسر protobuf کوچک در `geek-config`) و inline به sing-box می‌دهد. پس «هوشمند» در هر دو حالت با یک داده مسیر می‌دهد.
+   - تغییر نسبت به طرح فاز ۰: در حالت پروکسی سیستم هنوز Xray مسیر را تعیین می‌کند (فاز ۳a) و در حالت TUN، sing-box.
+ - **Kill Switch** فقط در حالت TUN است، همان‌طور که در طراحی آمده. چیزی که بیرون می‌رود: loopback، کارت TUN، اتصال‌های خود sing-box، DHCP و در صورت اجازه شبکه‌ی محلی. بقیه بسته است. اتصال‌های sing-box در هر سیستم‌عامل این‌طور شناخته می‌شوند:
+@@ -425,7 +439,7 @@ GeekVPN-Desktop/
+   - آستانه قابل انتخاب است: هرگز، قطعی، ۱، ۲ یا ۳ ثانیه (پیش‌فرض ۲ ثانیه).
+   - جابه‌جایی در همان جا انجام می‌شود: geekcore با کانفیگ سرور جدید روی همان پورت‌ها (یا همان upstream حالت TUN) بالا می‌آید. پروکسی سیستم و sing-box چیزی نمی‌فهمند و زمان اتصال ادامه پیدا می‌کند. اگر سرور جدید ترافیک رد نکند، کانفیگ قبلی برمی‌گردد.
+   - با انتخاب دستی سرور، Failover خاموش است.
+-- **تست سرعت**: همان endpointهای Cloudflare و همان سقف‌های اندروید (پینگ میانه‌ی ۵ بار، دانلود ۵۰ و آپلود ۲۰ مگابایت، هر مرحله حداکثر ۱۰ ثانیه). در حالت پروکسی سیستم از پروکسی HTTP محلی رد می‌شود و در حالت TUN خودبه‌خود از تونل.
++- **تست سرعت**: همان endpointهای Cloudflare و همان سقف‌های اندروید (پینگ میانه‌ی حداکثر ۲۰ بار در ۴ ثانیه، بدون شمردن درخواست اول که اتصال را باز می‌کند؛ دانلود ۵۰ و آپلود ۲۰ مگابایت، هر مرحله حداکثر ۱۰ ثانیه). در حالت پروکسی سیستم از پروکسی HTTP محلی رد می‌شود و در حالت TUN خودبه‌خود از تونل. نتیجه کمترین، بیشترین، p95، جهش‌ها و پینگ‌های بی‌جواب را هم دارد (`quality`)؛ صفحه p95 و جهش را بعد از پایان تست نشان می‌دهد.
+ - **لاگ هسته**: خط‌های آخر Xray.
+ - **تست‌شده روی لینوکس**:
+   - Failover end-to-end: با دو سرور VLESS، سرور در حال استفاده کشته شد و اتصال بعد از ۴۰ ثانیه، بدون قطع و بدون تغییر پروکسی سیستم، به سرور دیگر رفت.
+diff --git a/scripts/fetch-geo.sh b/scripts/fetch-geo.sh
+index 8e05bf5..aa487f2 100755
+--- a/scripts/fetch-geo.sh
++++ b/scripts/fetch-geo.sh
+@@ -2,85 +2,73 @@
+ # The geo files Xray's routing reads (geosite:category-ir, geoip:ir,
+ # geoip:private), from the same source as the Android app's AAR.
+ #
+-# Versions are pinned in geo.lock.json (tag + sha256). Without that file
+-# the script still works but warns and only checks size — CI must have the
+-# lock file. Update it: scripts/fetch-geo.sh --update-lock
++# geo.lock.json pins the release and the sha256 of every file; anything else
++# is refused. To move to the newest releases:
++#   scripts/fetch-geo.sh --update-lock
++# which also checks the files against the checksums published with them.
+ set -euo pipefail
+ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+-DIR="$ROOT/apps/desktop/src-tauri/resources/geo"
+-LOCK="$ROOT/scripts/geo.lock.json"
+-mkdir -p "$DIR"
++DIR="${GEO_DIR:-$ROOT/apps/desktop/src-tauri/resources/geo}"
++LOCK="${GEO_LOCK:-$ROOT/scripts/geo.lock.json}"
++RULES=https://github.com/Loyalsoldier/v2ray-rules-dat
++GEOIP=https://github.com/Loyalsoldier/geoip
++PRIVATE=geoip-only-cn-private.dat
+ 
+-update_lock=false
+-[[ "${1:-}" == --update-lock ]] && update_lock=true
++fail() { echo "fetch-geo: $*" >&2; exit 1; }
++get() { curl -fsSL --retry 3 "$1" -o "$2"; }
++sha256_of() {
++  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
++}
++# jq on Windows ends its lines with CRLF.
++lock() { jq -r "$1 // empty" "$LOCK" | tr -d '\r'; }
++newest() { git ls-remote --tags --refs "$1" | sed 's|.*refs/tags/||' | grep -E '^[0-9]{12}$' | sort | tail -1; }
+ 
+-# Pinned versions (update via --update-lock). Fallback to latest if no lock.
+-if [[ -f "$LOCK" && "$update_lock" == false ]]; then
+-  base=$(jq -r '.v2ray_rules_dat.url' "$LOCK" 2>/dev/null || echo "")
+-  geosite_tag=$(jq -r '.v2ray_rules_dat.tag' "$LOCK" 2>/dev/null || echo "")
+-  geoip_private_url=$(jq -r '.geoip_private.url' "$LOCK" 2>/dev/null || echo "")
+-  if [[ -n "$base" && -n "$geoip_private_url" ]]; then
+-    echo "using pinned geo from $LOCK ($geosite_tag)"
+-    curl -fsSL "$base/geoip.dat" -o "$DIR/geoip.dat"
+-    curl -fsSL "$base/geosite.dat" -o "$DIR/geosite.dat"
+-    curl -fsSL "$geoip_private_url" -o "$DIR/geoip-only-cn-private.dat"
+-    # Verify sha256 if present in lock file
+-    if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
+-      for f in geoip.dat geosite.dat geoip-only-cn-private.dat; do
+-        expected=$(jq -r --arg k "$f" '.sha256[$k] // empty' "$LOCK" 2>/dev/null || echo "")
+-        if [[ -n "$expected" ]]; then
+-          if command -v sha256sum >/dev/null 2>&1; then
+-            actual=$(sha256sum "$DIR/$f" | cut -d' ' -f1)
+-          else
+-            actual=$(shasum -a 256 "$DIR/$f" | cut -d' ' -f1)
+-          fi
+-          if [[ "$actual" != "$expected" ]]; then
+-            echo "sha256 mismatch for $f: expected $expected, got $actual" >&2
+-            exit 1
+-          fi
+-          echo "sha256 ok: $f"
+-        fi
+-      done
+-    fi
+-  else
+-    echo "warning: geo.lock.json malformed, falling back to latest" >&2
+-    base=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download
+-    curl -fsSL "$base/geoip.dat" -o "$DIR/geoip.dat"
+-    curl -fsSL "$base/geosite.dat" -o "$DIR/geosite.dat"
+-    curl -fsSL https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat \
+-      -o "$DIR/geoip-only-cn-private.dat"
+-  fi
++mkdir -p "$DIR"
++WORK="$(mktemp -d)"
++trap 'rm -rf "$WORK"' EXIT
++
++if [[ "${1:-}" == --update-lock ]]; then
++  tag="$(newest "$RULES")"
++  private_tag="$(newest "$GEOIP")"
++  [[ -n "$tag" && -n "$private_tag" ]] || fail "could not read the newest release tags"
++  base="$RULES/releases/download/$tag"
++  private_url="$GEOIP/releases/download/$private_tag/$PRIVATE"
+ else
+-  if [[ ! -f "$LOCK" ]]; then
+-    echo "warning: $LOCK not found — using latest without hash verification (not for CI)" >&2
+-  fi
+-  base=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download
+-  curl -fsSL "$base/geoip.dat" -o "$DIR/geoip.dat"
+-  curl -fsSL "$base/geosite.dat" -o "$DIR/geosite.dat"
+-  curl -fsSL https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat \
+-    -o "$DIR/geoip-only-cn-private.dat"
+-  if [[ "$update_lock" == true ]]; then
+-    tag=$(curl -fsSL https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest | jq -r '.tag_name' 2>/dev/null || echo "latest")
+-    if command -v sha256sum >/dev/null 2>&1; then
+-      sha_geoip=$(sha256sum "$DIR/geoip.dat" | cut -d' ' -f1)
+-      sha_geosite=$(sha256sum "$DIR/geosite.dat" | cut -d' ' -f1)
+-      sha_private=$(sha256sum "$DIR/geoip-only-cn-private.dat" | cut -d' ' -f1)
+-    else
+-      sha_geoip=$(shasum -a 256 "$DIR/geoip.dat" | cut -d' ' -f1)
+-      sha_geosite=$(shasum -a 256 "$DIR/geosite.dat" | cut -d' ' -f1)
+-      sha_private=$(shasum -a 256 "$DIR/geoip-only-cn-private.dat" | cut -d' ' -f1)
+-    fi
+-    jq -n \
+-      --arg tag "$tag" \
+-      --arg base "$base" \
+-      --arg priv_url "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat" \
+-      --arg s1 "$sha_geoip" --arg s2 "$sha_geosite" --arg s3 "$sha_private" \
+-      '{ v2ray_rules_dat: { tag: $tag, url: $base }, geoip_private: { url: $priv_url }, sha256: { "geoip.dat": $s1, "geosite.dat": $s2, "geoip-only-cn-private.dat": $s3 } }' > "$LOCK"
+-    echo "wrote $LOCK ($tag)"
+-  fi
++  [[ -f "$LOCK" ]] || fail "$LOCK is missing (scripts/fetch-geo.sh --update-lock writes one)"
++  tag="$(lock .v2ray_rules_dat.tag)"
++  base="$(lock .v2ray_rules_dat.url)"
++  private_url="$(lock .geoip_private.url)"
++  [[ -n "$base" && -n "$private_url" ]] || fail "$LOCK is malformed"
++  echo "using pinned geo from $LOCK ($tag)"
+ fi
+ 
+-for f in geoip.dat geosite.dat geoip-only-cn-private.dat; do
+-  [[ $(stat -c %s "$DIR/$f" 2>/dev/null || stat -f %z "$DIR/$f") -gt 10000 ]] || { echo "$f too small" >&2; exit 1; }
++get "$base/geoip.dat" "$WORK/geoip.dat"
++get "$base/geosite.dat" "$WORK/geosite.dat"
++get "$private_url" "$WORK/$PRIVATE"
++
++for f in geoip.dat geosite.dat "$PRIVATE"; do
++  if [[ "${1:-}" == --update-lock ]]; then
++    case "$f" in "$PRIVATE") sum="$private_url" ;; *) sum="$base/$f" ;; esac
++    get "$sum.sha256sum" "$WORK/$f.sha256sum"
++    want="$(cut -d' ' -f1 "$WORK/$f.sha256sum")"
++  else
++    want="$(lock ".sha256[\"$f\"]")"
++    [[ -n "$want" ]] || fail "no sha256 for $f in $LOCK"
++  fi
++  got="$(sha256_of "$WORK/$f")"
++  [[ "$got" == "$want" ]] || fail "sha256 mismatch for $f: expected $want, got $got"
++  echo "sha256 ok: $f"
+ done
++
++# Only checked files reach the app.
++for f in geoip.dat geosite.dat "$PRIVATE"; do mv -f "$WORK/$f" "$DIR/$f"; done
++
++if [[ "${1:-}" == --update-lock ]]; then
++  jq -n --arg tag "$tag" --arg base "$base" --arg ptag "$private_tag" --arg purl "$private_url" --arg pname "$PRIVATE" \
++    --arg s1 "$(sha256_of "$DIR/geoip.dat")" --arg s2 "$(sha256_of "$DIR/geosite.dat")" --arg s3 "$(sha256_of "$DIR/$PRIVATE")" \
++    '{ v2ray_rules_dat: { tag: $tag, url: $base }, geoip_private: { tag: $ptag, url: $purl }, sha256: { "geoip.dat": $s1, "geosite.dat": $s2, ($pname): $s3 } }' \
++    > "$WORK/lock.json"
++  mv -f "$WORK/lock.json" "$LOCK"
++  echo "wrote $LOCK ($tag, $private_tag)"
++fi
+ echo "geo data in $DIR"
+diff --git a/scripts/fetch-hev.sh b/scripts/fetch-hev.sh
+index 97fe3fc..a633da5 100644
+--- a/scripts/fetch-hev.sh
++++ b/scripts/fetch-hev.sh
+@@ -54,7 +54,8 @@ sha256_of() {
+   elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+   else
+     # PowerShell fallback (Windows CI)
+-    powershell.exe -NoProfile -Command "(Get-FileHash -Algorithm SHA256 '$1').Hash.ToLower()" 2>/dev/null | tr -d '\r\n'
++    local p="$1"; command -v cygpath >/dev/null 2>&1 && p="$(cygpath -w "$1")"
++    powershell.exe -NoProfile -Command "(Get-FileHash -Algorithm SHA256 '$p').Hash.ToLower()" 2>/dev/null | tr -d '\r\n'
+   fi
+ }
+ 
+@@ -68,7 +69,9 @@ fi
+ if command -v unzip >/dev/null 2>&1; then
+   unzip -q "$ZIP" -d "$WORK/unzipped"
+ elif command -v powershell.exe >/dev/null 2>&1; then
+-  powershell.exe -NoProfile -Command "Expand-Archive -Path '$ZIP' -DestinationPath '$WORK/unzipped' -Force" >/dev/null
++  # PowerShell does not know Git Bash's /tmp; give it Windows paths.
++  winpath() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
++  powershell.exe -NoProfile -Command "Expand-Archive -Path '$(winpath "$ZIP")' -DestinationPath '$(winpath "$WORK/unzipped")' -Force" >/dev/null
+ elif command -v 7z >/dev/null 2>&1; then
+   7z x -y -o"$WORK/unzipped" "$ZIP" >/dev/null
+ else
+diff --git a/scripts/geo.lock.json b/scripts/geo.lock.json
+index 5d349fb..ba3256d 100644
+--- a/scripts/geo.lock.json
++++ b/scripts/geo.lock.json
+@@ -1,11 +1,15 @@
+-﻿{
++{
+   "v2ray_rules_dat": {
+     "tag": "202610032254",
+     "url": "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/202610032254"
+   },
+   "geoip_private": {
+-    "url": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat"
++    "tag": "202612240016",
++    "url": "https://github.com/Loyalsoldier/geoip/releases/download/202612240016/geoip-only-cn-private.dat"
+   },
+-  "sha256": {},
+-  "_note": "Run scripts/fetch-geo.sh --update-lock to fill sha256. CI verifies them when present; pinned tag still ensures reproducible url."
++  "sha256": {
++    "geoip.dat": "391b522361c52804e486a98b53d97f3d9c1d3e4e4217bb34954774a0b456b9fd",
++    "geosite.dat": "59b6ed33176b6f03debcfa3105d42de268475ffa8a1e010f481985256e375262",
++    "geoip-only-cn-private.dat": "c80012ba388298cf159ca01f288135140134bda769a28d0f847638d0f183434c"
++  }
+ }

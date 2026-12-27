@@ -7,7 +7,9 @@ import { useAuth } from "../lib/AuthContext";
 import { faDigits } from "../lib/fa";
 import { countryFa, daysLeft, elapsed, flagFor, flagOf, plainName, speed } from "../lib/format";
 import { exitIp, system, type ExitIp } from "../lib/servers";
-import { useTunnel } from "../lib/TunnelContext";
+import { maskIp, useHideIp } from "../lib/privacy";
+import { sparkPath } from "../lib/spark";
+import { HISTORY, useTunnel } from "../lib/TunnelContext";
 import { ServerMark, ServerPanel } from "./ServerList";
 import { countdown, timer, useAutoOff } from "../lib/timer";
 
@@ -29,10 +31,26 @@ function greeting(hour: number): { fa: string; en: string } {
   return { fa: "شب بخیر", en: "Good evening" };
 }
 
-/** One figure of the Down / Up / Ping strip. */
-function Figure({ label, value, unit }: { label: string; value: string; unit?: string }) {
+/** Below this peak (bytes/s) the graph keeps its scale, so idle traffic stays flat. */
+const SPARK_FLOOR = 64 * 1024;
+
+/** The last minute of a speed, drawn behind its figure. */
+function Spark({ values }: { values: number[] }) {
+  const p = sparkPath(values, HISTORY, 100, 40, SPARK_FLOOR);
+  if (!p) return null;
   return (
-    <div className="flex min-w-0 flex-1 flex-col gap-0.5 py-2.5">
+    <svg aria-hidden="true" viewBox="0 -1 100 42" preserveAspectRatio="none" className="pointer-events-none absolute inset-x-0 bottom-0 -z-10 h-[70%] w-full">
+      <path d={p.area} fill="#FFFFFF" fillOpacity="0.06" />
+      <path d={p.line} fill="none" stroke="#FFFFFF" strokeOpacity="0.16" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}
+
+/** One figure of the Down / Up / Ping strip, with its last minute if it has one. */
+function Figure({ label, value, unit, trend }: { label: string; value: string; unit?: string; trend?: number[] }) {
+  return (
+    <div className="relative isolate flex min-w-0 flex-1 flex-col gap-0.5 py-2.5">
+      {trend && <Spark values={trend} />}
       <span className="micro text-[9px] tracking-[0.2em]">{label}</span>
       <span dir="ltr" className="whitespace-nowrap text-right font-num text-xl font-medium">
         {value}
@@ -174,7 +192,8 @@ function AutoOff({ now }: { now: number }) {
 
 export function Home() {
   const { view: auth, showSignIn } = useAuth();
-  const { view, state, stats, busy, toggle, disconnect } = useTunnel();
+  const { view, state, stats, history, busy, toggle, disconnect } = useTunnel();
+  const [hideIp, setHideIp] = useHideIp();
   const on = state.status === "on";
   const connecting = state.status === "connecting";
   const failed = state.status === "failed";
@@ -308,9 +327,9 @@ export function Home() {
                 <div className="flex flex-col">
                   <Hair />
                   <div className="flex gap-3.5">
-                    <Figure label="Down" value={on ? down.value : "—"} unit={on ? down.unit : undefined} />
+                    <Figure label="Down" value={on ? down.value : "—"} unit={on ? down.unit : undefined} trend={on ? history.map((h) => h.downBps) : undefined} />
                     <Hair vertical />
-                    <Figure label="Up" value={on ? up.value : "—"} unit={on ? up.unit : undefined} />
+                    <Figure label="Up" value={on ? up.value : "—"} unit={on ? up.unit : undefined} trend={on ? history.map((h) => h.upBps) : undefined} />
                     <Hair vertical />
                     <Figure label="Ping" value={on ? String(state.delayMs) : "—"} unit={on ? "ms" : undefined} />
                   </div>
@@ -353,8 +372,19 @@ export function Home() {
                       title={live.exit?.country ? `IP خروجی · ${countryFa(live.exit.country)}` : "IP خروجی"}
                       end={
                         live.exit ? (
-                          <span dir="ltr" className="font-num select-text">
-                            {live.exit.ip}
+                          <span className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              aria-label={hideIp ? "نمایش IP" : "مخفی کردن IP"}
+                              title={hideIp ? "نمایش IP" : "مخفی کردن IP"}
+                              className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-white/15"
+                              onClick={() => setHideIp(!hideIp)}
+                            >
+                              <Icon name={hideIp ? "eye" : "eyeOff"} size={16} />
+                            </button>
+                            <span dir="ltr" className="font-num select-text">
+                              {hideIp ? maskIp(live.exit.ip) : live.exit.ip}
+                            </span>
                           </span>
                         ) : live.failed ? (
                           "پیدا نشد"

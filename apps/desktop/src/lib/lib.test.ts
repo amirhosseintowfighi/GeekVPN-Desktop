@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { faDigits } from "./fa";
 import { ago, bytes, countryCode, daysLeft, elapsed, plainName, speed } from "./format";
+import { maskIp } from "./privacy";
+import { sparkPath } from "./spark";
 import { NAV, shortcutAction, shortcutTarget } from "./nav";
 
 const key = (code: string, mods: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {}) => ({
@@ -271,5 +273,26 @@ describe("connection history", () => {
     expect(duration(7_509_000)).toBe("2:05:09");
     const e = (startedMs: number, endedMs: number): HistoryEntry => ({ serverName: "s", startedMs, endedMs, up: 1, down: 2, mode: "proxy", route: "smart", end: "manual", message: null });
     expect(historySummary([e(0, 1000), e(5000, 8000)])).toEqual({ count: 2, ms: 4000, bytes: 6 });
+  });
+});
+
+describe("sparkPath", () => {
+  it("puts the newest sample at the right edge and the peak at the top", () => {
+    expect(sparkPath([0, 100], 3, 100, 40, 10)?.line).toBe("M50 40L100 0");
+    expect(sparkPath([0, 100], 3, 100, 40, 10)?.area).toBe("M50 40L100 0L100 40L50 40Z");
+  });
+  it("keeps idle traffic flat and old samples out", () => {
+    expect(sparkPath([5, 5], 2, 100, 40, 1000)?.line).toBe("M0 39.8L100 39.8");
+    expect(sparkPath([9999, 0, 10], 2, 100, 40, 10)?.line).toBe("M0 40L100 0");
+  });
+  it("draws nothing from a single sample", () => {
+    expect(sparkPath([1], 60, 100, 40, 1)).toBeNull();
+  });
+});
+
+describe("maskIp", () => {
+  it("leaves no digit of the address", () => {
+    expect(maskIp("203.0.113.7")).toBe("•••.•••.•••.•••");
+    expect(maskIp("2001:db8::1")).not.toMatch(/[0-9a-f]/);
   });
 });

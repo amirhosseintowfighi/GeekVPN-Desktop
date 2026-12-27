@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use geek_config::{client_config, LanShare, iran_rules, tun_upstream_config, AppRouting, CustomRule, LocalPorts, Route, RuleLists, Server, TunSpec, Tuning, Upstream};
 use geek_core::{CoreError, CoreProcess};
 use geek_ipc::{ErrorCode, Event, Hello, HelperClient, IpcError, KillSwitch, Request, TunInfo, PROTOCOL};
-use geek_netplat::{apply_system_proxy, restore_system_proxy, ProxySpec, Snapshot};
+use geek_netplat::{apply_system_proxy_journaled, restore_system_proxy, ProxyJournal, ProxySpec, Snapshot};
 use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
@@ -238,6 +238,8 @@ pub struct Tunnel {
     pub history: crate::history::History,
     /// Why the next `Off` happens; back to «دستی» once booked.
     end: std::sync::Mutex<End>,
+    /// Servers' names, looked up past poisoned answers (see endpoint.rs).
+    pub endpoints: crate::endpoint::Endpoints,
 }
 
 impl Tunnel {
@@ -258,17 +260,20 @@ impl Tunnel {
             last_failure: std::sync::Mutex::new(None),
             history: crate::history::History::load(history_file),
             end: std::sync::Mutex::new(End::Manual),
+            endpoints: crate::endpoint::Endpoints::default(),
         }
     }
 
     /// At start-up: if the last run died with the system proxy set, put the
     /// user's own settings back.
     pub fn recover(&self) {
-        if let Ok(bytes) = std::fs::read(&self.snapshot_file) {
-            if let Ok(snap) = serde_json::from_slice::<Snapshot>(&bytes) {
-                let _ = restore_system_proxy(&snap);
-            }
-            let _ = std::fs::remove_file(&self.snapshot_file);
+        // The journal stays until the restore works: a failure now is tried
+        // again at the next start instead of leaving the proxy pointed at a
+        // port nothing listens on.
+        match self.journal().restore() {
+            Ok(true) => eprintln!("geekvpn: put back the system proxy an earlier run left changed"),
+            Ok(false) => {}
+            Err(e) => eprintln!("geekvpn: restoring the system proxy an earlier run left failed: {e}"),
         }
     }
 
@@ -348,10 +353,12 @@ impl Tunnel {
     ///
     /// List tests are held back while this runs, so they never compete
     /// with the connect for the network.
-    pub async fn connect(self: &Arc<Self>, app: &AppHandle, candidates: Vec<Candidate>, opts: ConnectOptions) -> Result<(), String> {
+    pub async fn connect(self: &Arc<Self>, app: &AppHandle, mut candidates: Vec<Candidate>, opts: ConnectOptions) -> Result<(), String> {
         if candidates.is_empty() {
             return Err(self.fail(app, "سروری برای اتصال نیست. اول یک سرویس یا لینک اضافه کن.".into(), false).await);
         }
+        let pool = candidates.len().min(RACE_MAX);
+        self.pin(&mut candidates[..pool]).await;
         // Switching modes: the other mode's pieces go first.
         match opts.mode {
             Mode::Proxy => self.stop_tun(false).await,
@@ -463,7 +470,9 @@ impl Tunnel {
             return Err(self.fail(app, core_message(&e), false).await);
         }
         let brought_up = match &helper {
-            None => self.point_system_proxy(&config).await.map(|note| (note, false)),
+            // An unsupported desktop says so; otherwise, ports other than the
+            // usual ones are worth a line (other apps may be set to 10808).
+            None => self.point_system_proxy(&config).await.map(|note| (note.or_else(|| ports_note(ports)), false)),
             Some(h) => self.tun_up(h, &upstream, opts, server, over).await.map(|()| (None, opts.kill_switch.is_some())),
         };
         let (note, kill_switch) = match brought_up {
@@ -558,10 +567,22 @@ impl Tunnel {
         let core = self.core().await?;
         let tuning = self.live.lock().await.as_ref().map(|l| l.tuning.clone()).ok_or("not connected")?;
         let bind = self.test_interface().await;
-        let pool = &pool[..pool.len().min(RACE_MAX)];
+        let mut pool = pool[..pool.len().min(RACE_MAX)].to_vec();
+        self.pin(&mut pool).await;
+        let pool = &pool[..];
         let (i, _) = self.race(&core, pool, &tuning, bind.as_deref()).await?;
         self.switch(app, &pool[i].server, pool[i].over.as_deref()).await?;
         Ok(pool[i].server.clone())
+    }
+
+    /// Candidates without a clean IP of their own dial their name's public
+    /// address (looked up past poisoned answers); SNI and Host keep the
+    /// name. A name with no usable answer is left to the core.
+    pub async fn pin(&self, candidates: &mut [Candidate]) {
+        let pinned = self.endpoints.pin(candidates.iter().filter(|c| c.over.is_none()).map(|c| c.server.address.as_str())).await;
+        for c in candidates.iter_mut().filter(|c| c.over.is_none()) {
+            c.over = pinned.get(&c.server.address).cloned();
+        }
     }
 
     /// The running connection's local HTTP proxy, for downloads that should
@@ -710,13 +731,17 @@ impl Tunnel {
         };
         let spec = ProxySpec { http_port: port("http"), socks_port: port("socks") };
         let mut slot = self.proxy.lock().await;
-        // Reconnecting: the saved snapshot is still the user's, keep it.
+        let journal = self.journal();
+        // Reconnecting: put the user's settings back first. If that fails the
+        // journal keeps them, and the apply below keeps the journal.
         if let Some(prev) = slot.as_ref() {
-            if let Err(e) = restore_system_proxy(prev) {
-                eprintln!("geekvpn: restore_system_proxy (reconnect) failed: {e}");
+            match restore_system_proxy(prev) {
+                Ok(()) => journal.clear(),
+                Err(e) => eprintln!("geekvpn: restore_system_proxy (reconnect) failed: {e}"),
             }
         }
-        let snap = match apply_system_proxy(&spec) {
+        // The user's settings are on disk before anything changes.
+        let snap = match apply_system_proxy_journaled(&spec, &journal) {
             Ok(s) => s,
             Err(geek_netplat::NetError::Unsupported) => {
                 return Ok(Some(format!(
@@ -726,25 +751,21 @@ impl Tunnel {
             }
             Err(e) => return Err(e.user_message()),
         };
-        if let Ok(bytes) = serde_json::to_vec(&snap) {
-            let _ = std::fs::write(&self.snapshot_file, bytes);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&self.snapshot_file, std::fs::Permissions::from_mode(0o600));
-            }
-        }
         *slot = Some(snap);
         Ok(None)
     }
 
     async fn release_system_proxy(&self) {
-        if let Some(snap) = self.proxy.lock().await.take() {
-            if let Err(e) = restore_system_proxy(&snap) {
-                eprintln!("geekvpn: restore_system_proxy failed: {e}");
-            }
+        let Some(snap) = self.proxy.lock().await.take() else { return };
+        match restore_system_proxy(&snap) {
+            Ok(()) => self.journal().clear(),
+            // Kept on disk: the next start tries again.
+            Err(e) => eprintln!("geekvpn: restore_system_proxy failed: {e}"),
         }
-        let _ = std::fs::remove_file(&self.snapshot_file);
+    }
+
+    fn journal(&self) -> ProxyJournal {
+        ProxyJournal::new(&self.snapshot_file)
     }
 
     /// Stops the TUN and releases the kill switch. With `leave_strict`, a
@@ -1230,6 +1251,21 @@ fn token() -> String {
 
 /// 10808/10809 when free (people point other apps at them by hand, as with
 /// v2rayN), otherwise whatever the OS gives.
+const DEFAULT_SOCKS: u16 = 10808;
+const DEFAULT_HTTP: u16 = 10809;
+
+/// When another program holds the usual ports, this connection runs on
+/// others for now; the setting is unchanged and the next connect tries the
+/// usual ones again.
+fn ports_note(ports: LocalPorts) -> Option<String> {
+    (ports.socks != DEFAULT_SOCKS || ports.http != DEFAULT_HTTP).then(|| {
+        format!(
+            "برنامه‌ی دیگری پورت {DEFAULT_SOCKS} یا {DEFAULT_HTTP} را گرفته بود؛ این اتصال روی {} (SOCKS) و {} (HTTP) است. اتصال بعدی دوباره پورت‌های همیشگی را امتحان می‌کند.",
+            ports.socks, ports.http
+        )
+    })
+}
+
 fn local_ports() -> LocalPorts {
     let pick = |want: u16| {
         TcpListener::bind(("127.0.0.1", want))
@@ -1238,8 +1274,8 @@ fn local_ports() -> LocalPorts {
             .map(|a| a.port())
             .unwrap_or(want)
     };
-    let socks = pick(10808);
-    let mut http = pick(10809);
+    let socks = pick(DEFAULT_SOCKS);
+    let mut http = pick(DEFAULT_HTTP);
     if http == socks {
         http = pick(0);
     }
@@ -1255,5 +1291,28 @@ pub fn core_message(e: &CoreError) -> String {
         }
         CoreError::Timeout(_) => "هسته‌ی اتصال جواب نداد.".into(),
         CoreError::Refused(r) => format!("کانفیگ این سرور اجرا نشد: {r}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unusual_ports_get_a_note() {
+        assert_eq!(ports_note(LocalPorts { socks: DEFAULT_SOCKS, http: DEFAULT_HTTP }), None);
+        let note = ports_note(LocalPorts { socks: 40001, http: DEFAULT_HTTP }).unwrap();
+        assert!(note.contains("40001") && note.contains("10809"), "{note}");
+    }
+
+    #[test]
+    fn a_held_port_is_not_used_and_the_default_stays() {
+        // Another program on 10808 (if this machine had it free).
+        let Ok(held) = TcpListener::bind(("127.0.0.1", DEFAULT_SOCKS)) else { return };
+        let ports = local_ports();
+        assert_ne!(ports.socks, DEFAULT_SOCKS);
+        assert_ne!(ports.socks, ports.http);
+        assert!(ports_note(ports).is_some());
+        drop(held);
     }
 }

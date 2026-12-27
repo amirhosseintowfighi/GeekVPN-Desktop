@@ -290,11 +290,34 @@ pub async fn connections_close(state: State<'_, ServersState>, id: Option<String
 
 // -- Programs, for «تونل برنامه‌ای» ---------------------------------------------------
 
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgramView {
     name: String,
     path: String,
+}
+
+/// Whether an executable belongs to the operating system rather than being
+/// something the customer runs. A guess from where it lives, used only for
+/// the order of the list.
+fn is_system_path(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_lowercase();
+    // macOS keeps its own apps (Safari, Mail) under /System too.
+    if p.contains("/applications/") {
+        return false;
+    }
+    let windows = p.as_bytes().get(1) == Some(&b':') && p[2..].starts_with("/windows/");
+    windows
+        || ["/system/", "/library/apple/", "/sbin/", "/usr/sbin/", "/usr/libexec/", "/usr/lib/systemd/", "/lib/systemd/"]
+            .iter()
+            .any(|d| p.starts_with(d))
+}
+
+/// One entry per executable, by name, the system's own after the rest.
+fn in_order(mut list: Vec<ProgramView>) -> Vec<ProgramView> {
+    list.sort_by_cached_key(|p| (is_system_path(&p.path), p.name.to_lowercase(), p.path.clone()));
+    list.dedup();
+    list
 }
 
 /// Running programs with an executable on disk, one entry per executable.
@@ -305,7 +328,7 @@ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
         let mut sys = System::new();
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_exe(UpdateKind::Always));
         let own = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let mut out: Vec<ProgramView> = sys
+        let out: Vec<ProgramView> = sys
             .processes()
             .values()
             .filter_map(|p| p.exe().map(|e| e.to_path_buf()))
@@ -316,9 +339,7 @@ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
             })
             .filter(|p| !p.name.is_empty())
             .collect();
-        out.sort();
-        out.dedup();
-        out
+        in_order(out)
     })
     .await
     .map_err(|e| e.to_string())
@@ -326,6 +347,30 @@ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_customers_programs_come_before_the_systems() {
+        let list = [
+            r"C:\Windows\System32\svchost.exe",
+            r"C:\Program Files\Telegram\Telegram.exe",
+            r"c:\windows\explorer.exe",
+            r"C:\Program Files\app\brave.exe",
+            r"C:\Windows\System32\svchost.exe",
+        ]
+        .map(|p| super::ProgramView { name: p.rsplit('\\').next().unwrap().trim_end_matches(".exe").into(), path: p.into() });
+        let names: Vec<String> = super::in_order(list.into()).into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["brave", "Telegram", "explorer", "svchost"]);
+    }
+
+    #[test]
+    fn system_programs_by_where_they_live() {
+        for p in ["/usr/lib/systemd/systemd-journald", "/usr/libexec/trustd", "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", r"D:\Windows\regedit.exe"] {
+            assert!(super::is_system_path(p), "{p}");
+        }
+        for p in ["/usr/lib/firefox/firefox", "/usr/bin/curl", "/Applications/Telegram.app/Contents/MacOS/Telegram", "/System/Applications/Mail.app/Contents/MacOS/Mail", r"C:\Windows Apps\x.exe", "é:x", ""] {
+            assert!(!super::is_system_path(p), "{p}");
+        }
+    }
+
     #[test]
     fn clash_connection_fields() {
         let c: super::ClashConn = serde_json::from_value(serde_json::json!({

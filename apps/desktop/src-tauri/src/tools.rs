@@ -1,7 +1,7 @@
 //! «تست سرعت» and «لاگ هسته».
 //!
-//! The speed test is the Android app's: Cloudflare's speed endpoints, five
-//! pings (the median counts), then download and upload, each stopped at ten
+//! The speed test is the Android app's: Cloudflare's speed endpoints, up to
+//! twenty pings (the median counts), then download and upload, each stopped at ten
 //! seconds or its byte budget. Connected in proxy mode it goes through the
 //! local HTTP proxy; in TUN mode the app's own traffic is in the tunnel
 //! anyway; disconnected it measures the network itself.
@@ -18,7 +18,11 @@ use crate::tunnel::TunnelState;
 
 pub const PROGRESS: &str = "speed://progress";
 const BASE: &str = "https://speed.cloudflare.com";
-const PINGS: usize = 5;
+const PINGS: usize = 20;
+/// The pings stop here even if fewer were sent (a slow link).
+const PING_PHASE: Duration = Duration::from_secs(4);
+/// One without an answer by now is lost.
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const DOWNLOAD_BYTES: u64 = 50_000_000;
 const UPLOAD_BYTES: u64 = 20_000_000;
 const PHASE: Duration = Duration::from_secs(10);
@@ -35,6 +39,9 @@ pub struct SpeedRun {
 pub struct SpeedResult {
     ping_ms: Option<u64>,
     jitter_ms: Option<u64>,
+    /// The spread behind the median: a line can have a good ping and still
+    /// stutter in calls and games.
+    quality: Option<Quality>,
     download_mbps: Option<f64>,
     upload_mbps: Option<f64>,
     /// Through the tunnel, or the network itself.
@@ -48,6 +55,35 @@ fn mbps(bytes: u64, elapsed: Duration) -> f64 {
     } else {
         bytes as f64 * 8.0 / secs / 1_000_000.0
     }
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Quality {
+    min_ms: u64,
+    max_ms: u64,
+    /// 95 of 100 pings are at least this quick (nearest rank).
+    p95_ms: u64,
+    /// Pings far above the usual one: twice the median, and 30 ms more.
+    spikes: usize,
+    /// Pings with no answer, of `sent`.
+    lost: usize,
+    sent: usize,
+}
+
+/// `None` when nothing came back.
+fn quality(pings: &[u64], lost: usize) -> Option<Quality> {
+    let mut v = pings.to_vec();
+    v.sort_unstable();
+    let mid = median(v.clone())?;
+    Some(Quality {
+        min_ms: v[0],
+        max_ms: v[v.len() - 1],
+        p95_ms: v[(v.len() * 95).div_ceil(100) - 1],
+        spikes: v.iter().filter(|p| **p >= mid * 2 && **p >= mid + 30).count(),
+        lost,
+        sent: v.len() + lost,
+    })
 }
 
 /// The middle value, so one slow handshake does not set the number.
@@ -93,20 +129,34 @@ async fn measure(app: &AppHandle, run: &SpeedRun, proxy: Option<u16>) -> Result<
     };
 
     // Ping: time to first byte of an empty download.
-    let mut pings = vec![];
-    for _ in 0..PINGS {
-        if cancelled() {
+    let ask = |limit: Duration| {
+        let req = client.get(format!("{BASE}/__down?bytes=0")).timeout(limit);
+        async move {
+            let start = Instant::now();
+            let r = req.send().await.ok().filter(|r| r.status().is_success())?;
+            let _ = r.bytes().await;
+            Some(start.elapsed().as_millis() as u64)
+        }
+    };
+    // The first opens the connection (DNS, TCP, TLS), which is not the
+    // line's ping; it only stands in if nothing after it answers.
+    let mut opened = None;
+    for _ in 0..3 {
+        if opened.is_some() || cancelled() {
             break;
         }
-        let start = Instant::now();
-        if let Ok(r) = client.get(format!("{BASE}/__down?bytes=0")).send().await {
-            if r.status().is_success() {
-                let _ = r.bytes().await;
-                pings.push(start.elapsed().as_millis() as u64);
-            }
+        opened = ask(Duration::from_secs(30)).await;
+    }
+    let (mut pings, mut lost) = (vec![], 0);
+    let start = Instant::now();
+    while opened.is_some() && pings.len() + lost < PINGS && start.elapsed() < PING_PHASE && !cancelled() {
+        match ask(PING_TIMEOUT).await {
+            Some(ms) => pings.push(ms),
+            None => lost += 1,
         }
     }
-    let ping = median(pings.clone());
+    let quality = quality(&pings, lost);
+    let ping = median(pings.clone()).or(opened);
     if ping.is_none() {
         return Err("به سرور تست سرعت (Cloudflare) نرسید.".into());
     }
@@ -179,7 +229,7 @@ async fn measure(app: &AppHandle, run: &SpeedRun, proxy: Option<u16>) -> Result<
         }
         emit("upload", up.unwrap_or(0.0));
     }
-    Ok(SpeedResult { ping_ms: ping, jitter_ms: jitter, download_mbps: down, upload_mbps: up, through_vpn: false })
+    Ok(SpeedResult { ping_ms: ping, jitter_ms: jitter, quality, download_mbps: down, upload_mbps: up, through_vpn: false })
 }
 
 /// «لاگ هسته»: the last lines geekcore wrote (Xray's log), for problem
@@ -199,6 +249,27 @@ mod tests {
         assert_eq!(super::mbps(0, Duration::from_secs(1)), 0.0);
         assert_eq!(super::median(vec![90, 30, 400, 50, 60]), Some(60));
         assert_eq!(super::median(vec![]), None);
+    }
+
+    #[test]
+    fn quality_shows_what_the_median_hides() {
+        assert_eq!(super::quality(&[], 3), None);
+        let one = super::quality(&[40], 0).unwrap();
+        assert_eq!((one.min_ms, one.p95_ms, one.max_ms, one.spikes, one.sent), (40, 40, 40, 0, 1));
+        // 18 steady pings and two stalls, one lost.
+        let mut v = vec![50; 18];
+        v.extend([400, 300]);
+        let q = super::quality(&v, 1).unwrap();
+        assert_eq!((q.min_ms, q.p95_ms, q.max_ms), (50, 300, 400));
+        assert_eq!((q.spikes, q.lost, q.sent), (2, 1, 21));
+        // On a very quick line, doubling a few ms is no spike.
+        assert_eq!(super::quality(&[5, 5, 5, 12], 0).unwrap().spikes, 0);
+    }
+
+    #[test]
+    fn the_app_reads_quality_in_camel_case() {
+        let v = serde_json::to_value(super::quality(&[10, 20], 1)).unwrap();
+        assert_eq!(v, serde_json::json!({ "minMs": 10, "maxMs": 20, "p95Ms": 20, "spikes": 0, "lost": 1, "sent": 3 }));
     }
 }
 

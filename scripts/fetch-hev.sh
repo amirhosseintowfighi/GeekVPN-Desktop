@@ -54,7 +54,8 @@ sha256_of() {
   elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
   else
     # PowerShell fallback (Windows CI)
-    powershell.exe -NoProfile -Command "(Get-FileHash -Algorithm SHA256 '$1').Hash.ToLower()" 2>/dev/null | tr -d '\r\n'
+    local p="$1"; command -v cygpath >/dev/null 2>&1 && p="$(cygpath -w "$1")"
+    powershell.exe -NoProfile -Command "(Get-FileHash -Algorithm SHA256 '$p').Hash.ToLower()" 2>/dev/null | tr -d '\r\n'
   fi
 }
 
@@ -68,7 +69,9 @@ fi
 if command -v unzip >/dev/null 2>&1; then
   unzip -q "$ZIP" -d "$WORK/unzipped"
 elif command -v powershell.exe >/dev/null 2>&1; then
-  powershell.exe -NoProfile -Command "Expand-Archive -Path '$ZIP' -DestinationPath '$WORK/unzipped' -Force" >/dev/null
+  # PowerShell does not know Git Bash's /tmp; give it Windows paths.
+  winpath() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
+  powershell.exe -NoProfile -Command "Expand-Archive -Path '$(winpath "$ZIP")' -DestinationPath '$(winpath "$WORK/unzipped")' -Force" >/dev/null
 elif command -v 7z >/dev/null 2>&1; then
   7z x -y -o"$WORK/unzipped" "$ZIP" >/dev/null
 else

@@ -1,0 +1,102 @@
+# Phase A — commands run (2026-12-27, Linux container)
+
+$ git -C nexustun log -1 --format="%H %cd"
+4e7ffaa2ef32b725553316fe084c2c3b7ca5cee8 Sat Dec 26 21:34:51 2026 +0330
+
+$ git ls-files | wc -l
+325
+
+$ per-folder .cs/.xaml line counts
+src/NexusTun.Core.Tests/         files=6    lines=591
+src/NexusTun.Core/               files=20   lines=4202
+src/NexusTun.Desktop/            files=42   lines=9221
+src/ServiceLib.UdpTest/          files=9    lines=863
+src/ServiceLib/                  files=229  lines=42559
+
+$ test attributes per file (Test|Fact|Theory)
+src/NexusTun.Core.Tests/NetworkTests.cs:17
+src/NexusTun.Core.Tests/ServerRouteClassifierTests.cs:3
+src/NexusTun.Core.Tests/GamingTests.cs:4
+src/NexusTun.Core.Tests/TunKillSwitchTests.cs:3
+src/NexusTun.Core.Tests/SplitTunnelTests.cs:3
+
+$ ls .github
+ls: cannot access '.github': No such file or directory
+
+$ which dotnet
+dotnet: not installed -> NexusTun tests NOT run (dotnet test src/NexusTun.Core.Tests)
+
+$ GeekVPN: git ls-files dump.rdb; file dump.rdb
+dump.rdb
+dump.rdb: Redis RDB file, version 0010
+
+$ GeekVPN: jq .sha256 scripts/geo.lock.json
+{}
+
+# Phase B / P0 — commands run 2026-12-27 at 5fb8c2d (Linux container)
+
+$ cargo clippy --workspace --all-targets -- -D warnings
+exit=0
+
+$ cargo check -p geek-netplat --target x86_64-pc-windows-gnu / x86_64-apple-darwin
+x86_64-pc-windows-gnu exit=0
+x86_64-apple-darwin exit=0
+
+$ cargo test --workspace
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+a_vless_tunnel_carries_http_through_the_local_proxy --- FAILED
+a_bad_config_is_refused_and_a_crash_is_reported --- FAILED
+thread 'a_vless_tunnel_carries_http_through_the_local_proxy' (581) panicked at crates/geek-core/tests/tunnel.rs:88:51:
+thread 'a_bad_config_is_refused_and_a_crash_is_reported' (580) panicked at crates/geek-core/tests/tunnel.rs:156:49:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+$ cargo test -p geekvpn-desktop live_lookup -- --ignored   (real UDP 53)
+thread 'endpoint::tests::live_lookup' (1204) panicked at apps/desktop/src-tauri/src/endpoint.rs:189:14:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 3.00s
+(fails here: this container has no UDP egress; rerun on a real network)
+
+$ pnpm -C apps/desktop check
+exit=0
+
+$ pnpm -C apps/desktop test
+ Test Files  4 passed (4)
+      Tests  36 passed (36)
+
+$ cargo fmt --all --check
+not clean, and not clean on origin/main either: 690 diff hunks now; CI does not run fmt. The two new files pass rustfmt --check:
+rustfmt --check new files: ok
+
+go: core/geekcore not changed in P0 -> go vet/test not run
+
+Correction: the 2 geek-core failures above came from an empty stub file
+standing in for the geekcore binary in this container (the test runs any
+file it finds there). After building the real one:
+$ bash scripts/build-geekcore.sh && cargo test -p geek-core
+test result: ok. 2 passed; 0 failed   (geek-core tests/tunnel.rs)
+
+# Phase B / P1 (Linux container, 2026-12-27)
+$ cargo clippy --workspace --all-targets -- -D warnings            exit=0
+$ cargo test --workspace                                           exit=0
+    geek-api unit 14, api 10, miniapp 6 (e2e 3 ignored); geek-config 54; geekvpn-desktop 46 (1 ignored: live_lookup)
+$ pnpm -C apps/desktop check                                       exit=0
+$ pnpm -C apps/desktop test                                        36 passed
+$ cargo clippy --all-targets --target x86_64-apple-darwin / x86_64-pc-windows-gnu -- -D warnings
+    geek-netplat, geek-config, geek-ipc, geek-helper               exit=0 on both
+    (macOS CI had failed on 3 needless borrows from P0-1; reproduced here, then fixed)
+$ scripts/fetch-geo.sh                                             3x sha256 ok, exit=0
+    altered hash in the lock: refused, exit=1; no hash: refused, exit=1; no file installed
+    --update-lock into a scratch lock, then a fetch with it: exit=0
+Not run: the speed test against Cloudflare; anything on real Windows or macOS.
+
+# Phase B / P2 (Linux container, 2026-12-27)
+$ pnpm -C apps/desktop check                                       exit=0
+$ pnpm -C apps/desktop test                                        41 passed
+$ cargo clippy -p geekvpn-desktop --all-targets -- -D warnings     clean
+$ cargo test -p geekvpn-desktop                                    48 passed (1 ignored: live_lookup)
+Home and the leak test were opened in Chromium with made-up data at 1280x800 and 1100x700.
+Not run: the real app on Windows or macOS.

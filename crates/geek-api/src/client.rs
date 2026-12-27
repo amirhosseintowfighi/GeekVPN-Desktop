@@ -30,6 +30,8 @@ pub struct ApiClient {
     /// `socks` was not compiled or the data was corrupt — then sign-in is
     /// direct-only.
     bootstrap: Option<reqwest::Client>,
+    /// Subscription links on the normal route, with their own redirect rules.
+    subs: reqwest::Client,
     base: Url,
 }
 
@@ -41,9 +43,11 @@ impl ApiClient {
             .build()
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let bootstrap = crate::bootstrap::build_bootstrap_client(user_agent);
+        let subs = subs_builder().user_agent(user_agent).build().map_err(|e| ApiError::Network(e.to_string()))?;
         Ok(Self {
             http,
             bootstrap,
+            subs,
             base,
         })
     }
@@ -220,12 +224,12 @@ impl ApiClient {
         if !matches!(parsed.scheme(), "https" | "http") {
             return Err(ApiError::Decode("subscription url must be http(s)://".into()));
         }
-        let mut clients = vec![self.http.clone()];
-        if let Ok(c) = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(10)).build() {
+        let mut clients = vec![self.subs.clone()];
+        if let Ok(c) = subs_builder().no_proxy().build() {
             clients.push(c);
         }
         for p in via {
-            if let Some(c) = reqwest::Proxy::all(p).ok().and_then(|p| reqwest::Client::builder().proxy(p).connect_timeout(Duration::from_secs(10)).build().ok()) {
+            if let Some(c) = reqwest::Proxy::all(p).ok().and_then(|p| subs_builder().proxy(p).build().ok()) {
                 clients.push(c);
             }
         }
@@ -302,10 +306,29 @@ async fn send<T: DeserializeOwned>(req: RequestBuilder, auth: Auth) -> Result<T,
     })
 }
 
+/// What every route to a subscription link shares. No `Referer`: it would
+/// hand the link, token included, to whoever it redirects to.
+fn subs_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(crate::redirect::policy())
+        .referer(false)
+}
+
 /// One route of `fetch_subscription_meta`.
 async fn fetch_one(client: reqwest::Client, url: String) -> Result<(String, crate::SubMeta), ApiError> {
     const MAX: usize = 2 * 1024 * 1024;
-    let mut resp = client.get(&url).timeout(REQUEST_TIMEOUT).send().await?;
+    let mut resp = client.get(&url).timeout(REQUEST_TIMEOUT).send().await.map_err(|e| {
+        if e.is_redirect() {
+            ApiError::Http {
+                status: e.status().map_or(302, |s| s.as_u16()),
+                title: "unsafe subscription redirect".into(),
+                message_fa: Some("لینک اشتراک به آدرس ناامنی هدایت می‌شود و باز نشد. از فروشنده لینک تازه بگیر.".into()),
+            }
+        } else {
+            e.into()
+        }
+    })?;
     if !resp.status().is_success() {
         return Err(ApiError::Http {
             status: resp.status().as_u16(),
@@ -333,4 +356,51 @@ async fn fetch_one(client: reqwest::Client, url: String) -> Result<(String, crat
         return Err(ApiError::Decode("not a subscription (a web page came back)".into()));
     }
     Ok((body, meta))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Names on the internet, answered by a mock standing in as the proxy.
+    async fn through(server: &MockServer, url: &str) -> Result<(String, crate::SubMeta), ApiError> {
+        let c = subs_builder().proxy(reqwest::Proxy::all(server.uri()).unwrap()).build().unwrap();
+        fetch_one(c, url.into()).await
+    }
+
+    async fn redirect(server: &MockServer, from: &str, to: &str) {
+        Mock::given(path(from)).respond_with(ResponseTemplate::new(302).insert_header("location", to)).mount(server).await;
+    }
+
+    #[tokio::test]
+    async fn a_moved_subscription_is_followed_without_telling_its_token() {
+        let server = MockServer::start().await;
+        redirect(&server, "/sub/TOKEN", "http://new.example/s").await;
+        Mock::given(path("/s")).respond_with(ResponseTemplate::new(200).set_body_string("vless://x")).mount(&server).await;
+        assert_eq!(through(&server, "http://old.example/sub/TOKEN").await.unwrap().0, "vless://x");
+        let asked = server.received_requests().await.unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[1].headers.get("referer").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_into_the_local_network_is_never_asked() {
+        let server = MockServer::start().await;
+        redirect(&server, "/sub", "http://192.168.1.1/reboot").await;
+        let e = through(&server, "http://a.example/sub").await.unwrap_err();
+        assert!(matches!(&e, ApiError::Http { title, .. } if title.contains("redirect")), "{e}");
+        assert!(!e.is_transient());
+        assert!(e.user_message().contains("ناامن"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_loop_ends() {
+        let server = MockServer::start().await;
+        redirect(&server, "/loop", "http://a.example/loop").await;
+        assert!(through(&server, "http://a.example/loop").await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 6);
+    }
 }

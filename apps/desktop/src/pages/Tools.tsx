@@ -340,7 +340,16 @@ function SpeedTest() {
           {error}
         </span>
       )}
-      <span className="text-[11px] leading-[1.8] text-ink-2">هر مرحله حداکثر ۱۰ ثانیه (دانلود تا ۵۰، آپلود تا ۲۰ مگابایت) از سرورهای Cloudflare.</span>
+      {/* The result takes the note's place: at the smallest window the card has no room to grow. */}
+      {result?.quality ? (
+        <span className="text-[11px] leading-[1.8] text-ink-2">
+          p95 پینگ: <b className="text-ink">{faDigits(result.quality.p95Ms)}</b> میلی‌ثانیه (۹۵٪ پینگ‌ها تا این حد)
+          <br />
+          جهش پینگ: <b className="text-ink">{faDigits(result.quality.spikes)}</b> بار از {faDigits(result.quality.sent - result.quality.lost)} پینگ
+        </span>
+      ) : (
+        <span className="text-[11px] leading-[1.8] text-ink-2">هر مرحله حداکثر ۱۰ ثانیه (دانلود تا ۵۰، آپلود تا ۲۰ مگابایت) از سرورهای Cloudflare.</span>
+      )}
     </Card>
   );
 }
