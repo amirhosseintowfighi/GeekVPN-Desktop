@@ -13,7 +13,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
-use geek_config::endpoint::{answers, first_usable, lookup_name, query, DOMESTIC_RESOLVERS, FOREIGN_RESOLVERS};
+use geek_config::endpoint::{
+    answers, first_usable, lookup_name, query, DOMESTIC_RESOLVERS, FOREIGN_RESOLVERS,
+};
 
 /// How long one group of resolvers gets.
 const TIER_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -32,7 +34,10 @@ pub struct Endpoints {
 impl Endpoints {
     /// For each server address that is a name: the public IP to dial
     /// instead. Addresses that are IPs, or got no usable answer, are absent.
-    pub async fn pin<'a>(&self, addresses: impl IntoIterator<Item = &'a str>) -> HashMap<String, String> {
+    pub async fn pin<'a>(
+        &self,
+        addresses: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, String> {
         let mut want: Vec<(String, String)> = Vec::new();
         let mut out = HashMap::new();
         for a in addresses {
@@ -96,7 +101,11 @@ async fn tier(resolvers: &[(&str, u16)], name: &str) -> Option<Ipv4Addr> {
             }
         })
     });
-    tokio::time::timeout(TIER_TIMEOUT, futures_util::future::select_ok(asks)).await.ok()?.ok().map(|(ip, _)| ip)
+    tokio::time::timeout(TIER_TIMEOUT, futures_util::future::select_ok(asks))
+        .await
+        .ok()?
+        .ok()
+        .map(|(ip, _)| ip)
 }
 
 /// One A query over UDP. A reply with only unusable addresses (a block
@@ -126,7 +135,13 @@ mod tests {
     #[test]
     fn ips_and_bad_names_are_not_looked_up() {
         let e = Endpoints::default();
-        let pinned = tauri::async_runtime::block_on(e.pin(["1.2.3.4", "[2001:db8::1]", "localhost", "printer.local", ""]));
+        let pinned = tauri::async_runtime::block_on(e.pin([
+            "1.2.3.4",
+            "[2001:db8::1]",
+            "localhost",
+            "printer.local",
+            "",
+        ]));
         assert!(pinned.is_empty());
         assert!(e.cache.lock().unwrap().is_empty());
     }
@@ -136,11 +151,17 @@ mod tests {
         let e = Endpoints::default();
         {
             let mut c = e.cache.lock().unwrap();
-            c.insert("a.example.com".into(), (Some(Ipv4Addr::new(104, 16, 1, 1)), Instant::now()));
+            c.insert(
+                "a.example.com".into(),
+                (Some(Ipv4Addr::new(104, 16, 1, 1)), Instant::now()),
+            );
             c.insert("b.example.com".into(), (None, Instant::now()));
         }
         let pinned = tauri::async_runtime::block_on(e.pin(["A.Example.com", "b.example.com"]));
-        assert_eq!(pinned.get("A.Example.com").map(String::as_str), Some("104.16.1.1"));
+        assert_eq!(
+            pinned.get("A.Example.com").map(String::as_str),
+            Some("104.16.1.1")
+        );
         assert!(!pinned.contains_key("b.example.com"));
     }
 
@@ -149,7 +170,10 @@ mod tests {
         let e = Endpoints::default();
         let old = Instant::now().checked_sub(HIT_TTL + Duration::from_secs(1));
         if let Some(old) = old {
-            e.cache.lock().unwrap().insert("a.example.com".into(), (Some(Ipv4Addr::new(1, 1, 1, 1)), old));
+            e.cache.lock().unwrap().insert(
+                "a.example.com".into(),
+                (Some(Ipv4Addr::new(1, 1, 1, 1)), old),
+            );
             assert_eq!(e.cached("a.example.com"), None);
         }
     }
@@ -160,7 +184,11 @@ mod tests {
     fn live_lookup() {
         let e = Endpoints::default();
         let pinned = tauri::async_runtime::block_on(e.pin(["one.one.one.one"]));
-        let ip: Ipv4Addr = pinned.get("one.one.one.one").expect("an answer").parse().unwrap();
+        let ip: Ipv4Addr = pinned
+            .get("one.one.one.one")
+            .expect("an answer")
+            .parse()
+            .unwrap();
         assert!(geek_config::endpoint::usable(ip));
     }
 
@@ -203,7 +231,10 @@ mod tests {
         assert!(started.elapsed() < TIER_TIMEOUT + Duration::from_millis(500));
         // Another resolver of the group still wins.
         let good = fake_resolver(vec![vec![[5, 6, 7, 8]]]);
-        let ip = tauri::async_runtime::block_on(tier(&[("127.0.0.1", bad), ("127.0.0.1", good)], "a.example.com"));
+        let ip = tauri::async_runtime::block_on(tier(
+            &[("127.0.0.1", bad), ("127.0.0.1", good)],
+            "a.example.com",
+        ));
         assert_eq!(ip, Some(Ipv4Addr::new(5, 6, 7, 8)));
     }
 }
