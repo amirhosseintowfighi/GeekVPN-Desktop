@@ -1,0 +1,1626 @@
+diff --git a/apps/desktop/src-tauri/src/endpoint.rs b/apps/desktop/src-tauri/src/endpoint.rs
+new file mode 100644
+index 0000000..e88466d
+--- /dev/null
++++ b/apps/desktop/src-tauri/src/endpoint.rs
+@@ -0,0 +1,240 @@
++//! Servers' own names, looked up before the core dials them, so that a
++//! filtered or hijacked resolver's private answer (10.10.34.x and the like)
++//! never becomes the address. See `geek_config::endpoint` for the rules.
++//!
++//! Foreign resolvers first, then domestic ones, each group asked at once;
++//! the first public answer wins. A name nobody answers usably is left to
++//! the core, as before. Answers are kept for half an hour (misses for two),
++//! so a test followed by a connect asks once.
++
++use std::collections::HashMap;
++use std::net::Ipv4Addr;
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++use futures_util::stream::{self, StreamExt};
++use geek_config::endpoint::{
++    answers, first_usable, lookup_name, query, DOMESTIC_RESOLVERS, FOREIGN_RESOLVERS,
++};
++
++/// How long one group of resolvers gets.
++const TIER_TIMEOUT: Duration = Duration::from_millis(1500);
++/// Longer than a test result stays «fresh» (15 min), so an instant start
++/// after a test never waits on a lookup.
++const HIT_TTL: Duration = Duration::from_secs(1800);
++const MISS_TTL: Duration = Duration::from_secs(120);
++/// Names looked up at once.
++const PARALLEL: usize = 32;
++
++#[derive(Default)]
++pub struct Endpoints {
++    cache: Mutex<HashMap<String, (Option<Ipv4Addr>, Instant)>>,
++}
++
++impl Endpoints {
++    /// For each server address that is a name: the public IP to dial
++    /// instead. Addresses that are IPs, or got no usable answer, are absent.
++    pub async fn pin<'a>(
++        &self,
++        addresses: impl IntoIterator<Item = &'a str>,
++    ) -> HashMap<String, String> {
++        let mut want: Vec<(String, String)> = Vec::new();
++        let mut out = HashMap::new();
++        for a in addresses {
++            let Some(name) = lookup_name(a) else { continue };
++            if out.contains_key(a) || want.iter().any(|(w, _)| w == a) {
++                continue;
++            }
++            match self.cached(&name) {
++                Some(Some(ip)) => {
++                    out.insert(a.to_string(), ip.to_string());
++                }
++                Some(None) => {}
++                None => want.push((a.to_string(), name)),
++            }
++        }
++        let found: Vec<(String, String, Option<Ipv4Addr>)> = stream::iter(want)
++            .map(|(a, name)| async move {
++                let ip = resolve(&name).await;
++                (a, name, ip)
++            })
++            .buffer_unordered(PARALLEL)
++            .collect()
++            .await;
++        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
++        for (a, name, ip) in found {
++            cache.insert(name, (ip, Instant::now()));
++            if let Some(ip) = ip {
++                out.insert(a, ip.to_string());
++            }
++        }
++        out
++    }
++
++    fn cached(&self, name: &str) -> Option<Option<Ipv4Addr>> {
++        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
++        let (ip, at) = cache.get(name)?;
++        let ttl = if ip.is_some() { HIT_TTL } else { MISS_TTL };
++        (at.elapsed() < ttl).then_some(*ip)
++    }
++}
++
++async fn resolve(name: &str) -> Option<Ipv4Addr> {
++    let at53 = |list: &[&'static str]| list.iter().map(|r| (*r, 53)).collect::<Vec<_>>();
++    if let Some(ip) = tier(&at53(&FOREIGN_RESOLVERS), name).await {
++        return Some(ip);
++    }
++    let ip = tier(&at53(&DOMESTIC_RESOLVERS), name).await;
++    if ip.is_none() {
++        eprintln!("geekvpn: no usable answer for a server name; the core resolves it");
++    }
++    ip
++}
++
++/// Every resolver of a group at once; the first usable answer.
++async fn tier(resolvers: &[(&str, u16)], name: &str) -> Option<Ipv4Addr> {
++    let asks = resolvers.iter().map(|r| {
++        Box::pin(async move {
++            match ask(*r, name).await {
++                Some(ip) => Ok(ip),
++                None => Err(()),
++            }
++        })
++    });
++    tokio::time::timeout(TIER_TIMEOUT, futures_util::future::select_ok(asks))
++        .await
++        .ok()?
++        .ok()
++        .map(|(ip, _)| ip)
++}
++
++/// One A query over UDP. A reply with only unusable addresses (a block
++/// page's) counts as no answer, so the group's other resolvers can still win.
++async fn ask(resolver: (&str, u16), name: &str) -> Option<Ipv4Addr> {
++    let b = uuid::Uuid::new_v4();
++    let id = u16::from_be_bytes([b.as_bytes()[0], b.as_bytes()[1]]);
++    let q = query(id, name)?;
++    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
++    sock.connect(resolver).await.ok()?;
++    sock.send(&q).await.ok()?;
++    let mut buf = [0u8; 1500];
++    // Several replies can arrive (an injected one first): read until one is
++    // ours and usable, or the group's time is up.
++    loop {
++        let n = sock.recv(&mut buf).await.ok()?;
++        if let Some(ip) = first_usable(&answers(id, &buf[..n])) {
++            return Some(ip);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn ips_and_bad_names_are_not_looked_up() {
++        let e = Endpoints::default();
++        let pinned = tauri::async_runtime::block_on(e.pin([
++            "1.2.3.4",
++            "[2001:db8::1]",
++            "localhost",
++            "printer.local",
++            "",
++        ]));
++        assert!(pinned.is_empty());
++        assert!(e.cache.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn cached_answers_are_used_and_misses_skipped() {
++        let e = Endpoints::default();
++        {
++            let mut c = e.cache.lock().unwrap();
++            c.insert(
++                "a.example.com".into(),
++                (Some(Ipv4Addr::new(104, 16, 1, 1)), Instant::now()),
++            );
++            c.insert("b.example.com".into(), (None, Instant::now()));
++        }
++        let pinned = tauri::async_runtime::block_on(e.pin(["A.Example.com", "b.example.com"]));
++        assert_eq!(
++            pinned.get("A.Example.com").map(String::as_str),
++            Some("104.16.1.1")
++        );
++        assert!(!pinned.contains_key("b.example.com"));
++    }
++
++    #[test]
++    fn stale_entries_expire() {
++        let e = Endpoints::default();
++        let old = Instant::now().checked_sub(HIT_TTL + Duration::from_secs(1));
++        if let Some(old) = old {
++            e.cache.lock().unwrap().insert(
++                "a.example.com".into(),
++                (Some(Ipv4Addr::new(1, 1, 1, 1)), old),
++            );
++            assert_eq!(e.cached("a.example.com"), None);
++        }
++    }
++
++    /// Real resolvers over the network: `cargo test -p geekvpn-desktop live_lookup -- --ignored`.
++    #[test]
++    #[ignore = "needs UDP 53 to the internet"]
++    fn live_lookup() {
++        let e = Endpoints::default();
++        let pinned = tauri::async_runtime::block_on(e.pin(["one.one.one.one"]));
++        let ip: Ipv4Addr = pinned
++            .get("one.one.one.one")
++            .expect("an answer")
++            .parse()
++            .unwrap();
++        assert!(geek_config::endpoint::usable(ip));
++    }
++
++    /// A resolver on localhost that answers every query with `replies`,
++    /// in order (an injected block-page answer can come before the real one).
++    fn fake_resolver(replies: Vec<Vec<[u8; 4]>>) -> u16 {
++        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++        let port = sock.local_addr().unwrap().port();
++        std::thread::spawn(move || {
++            let mut buf = [0u8; 512];
++            while let Ok((n, from)) = sock.recv_from(&mut buf) {
++                for ips in &replies {
++                    let mut p = buf[..n].to_vec();
++                    p[2] |= 0x80;
++                    p[7] = ips.len() as u8;
++                    for ip in ips {
++                        p.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
++                        p.extend_from_slice(ip);
++                    }
++                    let _ = sock.send_to(&p, from);
++                }
++            }
++        });
++        port
++    }
++
++    #[test]
++    fn a_poisoned_reply_is_skipped_for_the_real_one() {
++        let port = fake_resolver(vec![vec![[10, 10, 34, 35]], vec![[104, 16, 1, 1]]]);
++        let ip = tauri::async_runtime::block_on(tier(&[("127.0.0.1", port)], "a.example.com"));
++        assert_eq!(ip, Some(Ipv4Addr::new(104, 16, 1, 1)));
++    }
++
++    #[test]
++    fn only_poisoned_answers_mean_no_answer() {
++        let bad = fake_resolver(vec![vec![[10, 10, 34, 36], [192, 168, 1, 1]]]);
++        let started = Instant::now();
++        let ip = tauri::async_runtime::block_on(tier(&[("127.0.0.1", bad)], "a.example.com"));
++        assert_eq!(ip, None);
++        assert!(started.elapsed() < TIER_TIMEOUT + Duration::from_millis(500));
++        // Another resolver of the group still wins.
++        let good = fake_resolver(vec![vec![[5, 6, 7, 8]]]);
++        let ip = tauri::async_runtime::block_on(tier(
++            &[("127.0.0.1", bad), ("127.0.0.1", good)],
++            "a.example.com",
++        ));
++        assert_eq!(ip, Some(Ipv4Addr::new(5, 6, 7, 8)));
++    }
++}
+diff --git a/apps/desktop/src-tauri/src/lib.rs b/apps/desktop/src-tauri/src/lib.rs
+index 4ea9370..71abb21 100644
+--- a/apps/desktop/src-tauri/src/lib.rs
++++ b/apps/desktop/src-tauri/src/lib.rs
+@@ -4,6 +4,7 @@ mod cap;
+ mod deeplink;
+ mod desktop;
+ mod diagnose;
++mod endpoint;
+ mod history;
+ mod lan;
+ mod leak;
+diff --git a/apps/desktop/src-tauri/src/servers.rs b/apps/desktop/src-tauri/src/servers.rs
+index 1baeef2..1b6c597 100644
+--- a/apps/desktop/src-tauri/src/servers.rs
++++ b/apps/desktop/src-tauri/src/servers.rs
+@@ -554,7 +554,10 @@ pub async fn servers_test(app: AppHandle, state: State<'_, ServersState>) -> Res
+     // Round 0: every server on its own address.
+     let bind = state.tunnel.test_interface().await;
+     let tested = |s: &Server, ip: Option<&str>| crate::tunnel::probe_config(s, ip, &tuning, bind.as_deref());
+-    let mut items: Vec<_> = views.iter().map(|v| json!({ "id": v.server.id, "config": tested(&v.server, None) })).collect();
++    // Names are looked up past poisoned answers first, as connect does, so
++    // the test dials what a connection would.
++    let pinned = state.tunnel.endpoints.pin(views.iter().map(|v| v.server.address.as_str())).await;
++    let mut items: Vec<_> = views.iter().map(|v| json!({ "id": v.server.id, "config": tested(&v.server, pinned.get(&v.server.address).map(String::as_str)) })).collect();
+     for ip in &ips {
+         for v in &scannable {
+             items.push(json!({ "id": format!("{}@{ip}", v.server.id), "config": tested(&v.server, Some(ip)) }));
+diff --git a/apps/desktop/src-tauri/src/tunnel.rs b/apps/desktop/src-tauri/src/tunnel.rs
+index 6fa75e3..7383154 100644
+--- a/apps/desktop/src-tauri/src/tunnel.rs
++++ b/apps/desktop/src-tauri/src/tunnel.rs
+@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
+ use geek_config::{client_config, LanShare, iran_rules, tun_upstream_config, AppRouting, CustomRule, LocalPorts, Route, RuleLists, Server, TunSpec, Tuning, Upstream};
+ use geek_core::{CoreError, CoreProcess};
+ use geek_ipc::{ErrorCode, Event, Hello, HelperClient, IpcError, KillSwitch, Request, TunInfo, PROTOCOL};
+-use geek_netplat::{apply_system_proxy, restore_system_proxy, ProxySpec, Snapshot};
++use geek_netplat::{apply_system_proxy_journaled, restore_system_proxy, ProxyJournal, ProxySpec, Snapshot};
+ use serde::Serialize;
+ use serde_json::json;
+ use tauri::{AppHandle, Emitter, Manager};
+@@ -238,6 +238,8 @@ pub struct Tunnel {
+     pub history: crate::history::History,
+     /// Why the next `Off` happens; back to «دستی» once booked.
+     end: std::sync::Mutex<End>,
++    /// Servers' names, looked up past poisoned answers (see endpoint.rs).
++    pub endpoints: crate::endpoint::Endpoints,
+ }
+ 
+ impl Tunnel {
+@@ -258,17 +260,20 @@ impl Tunnel {
+             last_failure: std::sync::Mutex::new(None),
+             history: crate::history::History::load(history_file),
+             end: std::sync::Mutex::new(End::Manual),
++            endpoints: crate::endpoint::Endpoints::default(),
+         }
+     }
+ 
+     /// At start-up: if the last run died with the system proxy set, put the
+     /// user's own settings back.
+     pub fn recover(&self) {
+-        if let Ok(bytes) = std::fs::read(&self.snapshot_file) {
+-            if let Ok(snap) = serde_json::from_slice::<Snapshot>(&bytes) {
+-                let _ = restore_system_proxy(&snap);
+-            }
+-            let _ = std::fs::remove_file(&self.snapshot_file);
++        // The journal stays until the restore works: a failure now is tried
++        // again at the next start instead of leaving the proxy pointed at a
++        // port nothing listens on.
++        match self.journal().restore() {
++            Ok(true) => eprintln!("geekvpn: put back the system proxy an earlier run left changed"),
++            Ok(false) => {}
++            Err(e) => eprintln!("geekvpn: restoring the system proxy an earlier run left failed: {e}"),
+         }
+     }
+ 
+@@ -348,10 +353,12 @@ impl Tunnel {
+     ///
+     /// List tests are held back while this runs, so they never compete
+     /// with the connect for the network.
+-    pub async fn connect(self: &Arc<Self>, app: &AppHandle, candidates: Vec<Candidate>, opts: ConnectOptions) -> Result<(), String> {
++    pub async fn connect(self: &Arc<Self>, app: &AppHandle, mut candidates: Vec<Candidate>, opts: ConnectOptions) -> Result<(), String> {
+         if candidates.is_empty() {
+             return Err(self.fail(app, "سروری برای اتصال نیست. اول یک سرویس یا لینک اضافه کن.".into(), false).await);
+         }
++        let pool = candidates.len().min(RACE_MAX);
++        self.pin(&mut candidates[..pool]).await;
+         // Switching modes: the other mode's pieces go first.
+         match opts.mode {
+             Mode::Proxy => self.stop_tun(false).await,
+@@ -463,7 +470,9 @@ impl Tunnel {
+             return Err(self.fail(app, core_message(&e), false).await);
+         }
+         let brought_up = match &helper {
+-            None => self.point_system_proxy(&config).await.map(|note| (note, false)),
++            // An unsupported desktop says so; otherwise, ports other than the
++            // usual ones are worth a line (other apps may be set to 10808).
++            None => self.point_system_proxy(&config).await.map(|note| (note.or_else(|| ports_note(ports)), false)),
+             Some(h) => self.tun_up(h, &upstream, opts, server, over).await.map(|()| (None, opts.kill_switch.is_some())),
+         };
+         let (note, kill_switch) = match brought_up {
+@@ -558,12 +567,24 @@ impl Tunnel {
+         let core = self.core().await?;
+         let tuning = self.live.lock().await.as_ref().map(|l| l.tuning.clone()).ok_or("not connected")?;
+         let bind = self.test_interface().await;
+-        let pool = &pool[..pool.len().min(RACE_MAX)];
++        let mut pool = pool[..pool.len().min(RACE_MAX)].to_vec();
++        self.pin(&mut pool).await;
++        let pool = &pool[..];
+         let (i, _) = self.race(&core, pool, &tuning, bind.as_deref()).await?;
+         self.switch(app, &pool[i].server, pool[i].over.as_deref()).await?;
+         Ok(pool[i].server.clone())
+     }
+ 
++    /// Candidates without a clean IP of their own dial their name's public
++    /// address (looked up past poisoned answers); SNI and Host keep the
++    /// name. A name with no usable answer is left to the core.
++    pub async fn pin(&self, candidates: &mut [Candidate]) {
++        let pinned = self.endpoints.pin(candidates.iter().filter(|c| c.over.is_none()).map(|c| c.server.address.as_str())).await;
++        for c in candidates.iter_mut().filter(|c| c.over.is_none()) {
++            c.over = pinned.get(&c.server.address).cloned();
++        }
++    }
++
+     /// The running connection's local HTTP proxy, for downloads that should
+     /// also try the tunnel (system-proxy mode; in TUN mode everything goes
+     /// through it anyway).
+@@ -710,13 +731,17 @@ impl Tunnel {
+         };
+         let spec = ProxySpec { http_port: port("http"), socks_port: port("socks") };
+         let mut slot = self.proxy.lock().await;
+-        // Reconnecting: the saved snapshot is still the user's, keep it.
++        let journal = self.journal();
++        // Reconnecting: put the user's settings back first. If that fails the
++        // journal keeps them, and the apply below keeps the journal.
+         if let Some(prev) = slot.as_ref() {
+-            if let Err(e) = restore_system_proxy(prev) {
+-                eprintln!("geekvpn: restore_system_proxy (reconnect) failed: {e}");
++            match restore_system_proxy(prev) {
++                Ok(()) => journal.clear(),
++                Err(e) => eprintln!("geekvpn: restore_system_proxy (reconnect) failed: {e}"),
+             }
+         }
+-        let snap = match apply_system_proxy(&spec) {
++        // The user's settings are on disk before anything changes.
++        let snap = match apply_system_proxy_journaled(&spec, &journal) {
+             Ok(s) => s,
+             Err(geek_netplat::NetError::Unsupported) => {
+                 return Ok(Some(format!(
+@@ -726,25 +751,21 @@ impl Tunnel {
+             }
+             Err(e) => return Err(e.user_message()),
+         };
+-        if let Ok(bytes) = serde_json::to_vec(&snap) {
+-            let _ = std::fs::write(&self.snapshot_file, bytes);
+-            #[cfg(unix)]
+-            {
+-                use std::os::unix::fs::PermissionsExt;
+-                let _ = std::fs::set_permissions(&self.snapshot_file, std::fs::Permissions::from_mode(0o600));
+-            }
+-        }
+         *slot = Some(snap);
+         Ok(None)
+     }
+ 
+     async fn release_system_proxy(&self) {
+-        if let Some(snap) = self.proxy.lock().await.take() {
+-            if let Err(e) = restore_system_proxy(&snap) {
+-                eprintln!("geekvpn: restore_system_proxy failed: {e}");
+-            }
++        let Some(snap) = self.proxy.lock().await.take() else { return };
++        match restore_system_proxy(&snap) {
++            Ok(()) => self.journal().clear(),
++            // Kept on disk: the next start tries again.
++            Err(e) => eprintln!("geekvpn: restore_system_proxy failed: {e}"),
+         }
+-        let _ = std::fs::remove_file(&self.snapshot_file);
++    }
++
++    fn journal(&self) -> ProxyJournal {
++        ProxyJournal::new(&self.snapshot_file)
+     }
+ 
+     /// Stops the TUN and releases the kill switch. With `leave_strict`, a
+@@ -1230,6 +1251,21 @@ fn token() -> String {
+ 
+ /// 10808/10809 when free (people point other apps at them by hand, as with
+ /// v2rayN), otherwise whatever the OS gives.
++const DEFAULT_SOCKS: u16 = 10808;
++const DEFAULT_HTTP: u16 = 10809;
++
++/// When another program holds the usual ports, this connection runs on
++/// others for now; the setting is unchanged and the next connect tries the
++/// usual ones again.
++fn ports_note(ports: LocalPorts) -> Option<String> {
++    (ports.socks != DEFAULT_SOCKS || ports.http != DEFAULT_HTTP).then(|| {
++        format!(
++            "برنامه‌ی دیگری پورت {DEFAULT_SOCKS} یا {DEFAULT_HTTP} را گرفته بود؛ این اتصال روی {} (SOCKS) و {} (HTTP) است. اتصال بعدی دوباره پورت‌های همیشگی را امتحان می‌کند.",
++            ports.socks, ports.http
++        )
++    })
++}
++
+ fn local_ports() -> LocalPorts {
+     let pick = |want: u16| {
+         TcpListener::bind(("127.0.0.1", want))
+@@ -1238,8 +1274,8 @@ fn local_ports() -> LocalPorts {
+             .map(|a| a.port())
+             .unwrap_or(want)
+     };
+-    let socks = pick(10808);
+-    let mut http = pick(10809);
++    let socks = pick(DEFAULT_SOCKS);
++    let mut http = pick(DEFAULT_HTTP);
+     if http == socks {
+         http = pick(0);
+     }
+@@ -1257,3 +1293,26 @@ pub fn core_message(e: &CoreError) -> String {
+         CoreError::Refused(r) => format!("کانفیگ این سرور اجرا نشد: {r}"),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_unusual_ports_get_a_note() {
++        assert_eq!(ports_note(LocalPorts { socks: DEFAULT_SOCKS, http: DEFAULT_HTTP }), None);
++        let note = ports_note(LocalPorts { socks: 40001, http: DEFAULT_HTTP }).unwrap();
++        assert!(note.contains("40001") && note.contains("10809"), "{note}");
++    }
++
++    #[test]
++    fn a_held_port_is_not_used_and_the_default_stays() {
++        // Another program on 10808 (if this machine had it free).
++        let Ok(held) = TcpListener::bind(("127.0.0.1", DEFAULT_SOCKS)) else { return };
++        let ports = local_ports();
++        assert_ne!(ports.socks, DEFAULT_SOCKS);
++        assert_ne!(ports.socks, ports.http);
++        assert!(ports_note(ports).is_some());
++        drop(held);
++    }
++}
+diff --git a/crates/geek-config/src/endpoint.rs b/crates/geek-config/src/endpoint.rs
+new file mode 100644
+index 0000000..2cb7859
+--- /dev/null
++++ b/crates/geek-config/src/endpoint.rs
+@@ -0,0 +1,250 @@
++//! The server's own name, looked up before connecting, so a poisoned answer
++//! never becomes the address the core dials.
++//!
++//! Iran's filtering answers a blocked name with a private address
++//! (10.10.34.34-36), and so do some hijacked resolvers. The core, left to
++//! itself, takes the system resolver's word and dials it. Here the name is
++//! asked of foreign resolvers first, then domestic ones, each group at once,
++//! and only a public address counts; with none, the core resolves the name
++//! as before.
++//!
++//! The idea (and the tiers) come from NexusTun's `EndpointDns` (GPL-3.0);
++//! this is a separate implementation.
++
++use std::net::{IpAddr, Ipv4Addr};
++
++/// Asked first: their answers are not the local network's.
++pub const FOREIGN_RESOLVERS: [&str; 3] = ["8.8.8.8", "1.1.1.1", "9.9.9.9"];
++/// Asked when no foreign one gives a usable answer (an international link
++/// that drops UDP 53, or answers rewritten on the way): Shecan, Electro and
++/// TIC's public resolvers.
++pub const DOMESTIC_RESOLVERS: [&str; 6] = [
++    "178.22.122.100",
++    "185.51.200.2",
++    "78.157.42.100",
++    "78.157.42.101",
++    "217.218.127.127",
++    "217.218.155.155",
++];
++
++/// The name to look up for a server address, in ASCII (IDN names
++/// converted), or `None` when there is nothing to look up: an IP literal, a
++/// single label, a `.local` name, or not a host name at all.
++pub fn lookup_name(address: &str) -> Option<String> {
++    let a = address.trim().trim_end_matches('.');
++    if a.is_empty() || a.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
++        return None;
++    }
++    let ascii = match url::Host::parse(a).ok()? {
++        url::Host::Domain(d) => d,
++        _ => return None,
++    };
++    if !ascii.contains('.') || ascii.ends_with(".local") || ascii.len() > 253 {
++        return None;
++    }
++    ascii
++        .split('.')
++        .all(|l| !l.is_empty() && l.len() <= 63)
++        .then_some(ascii)
++}
++
++/// Whether an answer can be a server on the internet: not private, shared
++/// (CGNAT), loopback, link-local, multicast, reserved or unspecified.
++pub fn usable(ip: Ipv4Addr) -> bool {
++    !(crate::cdn::is_private(ip) || ip.is_multicast() || ip.is_broadcast() || ip.octets()[0] >= 224)
++}
++
++/// A recursive query for `name`'s A records.
++pub fn query(id: u16, name: &str) -> Option<Vec<u8>> {
++    let mut q = Vec::with_capacity(name.len() + 18);
++    q.extend_from_slice(&id.to_be_bytes());
++    // Recursion desired; one question.
++    q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
++    for label in name.split('.') {
++        let len = u8::try_from(label.len())
++            .ok()
++            .filter(|l| (1..=63).contains(l))?;
++        q.push(len);
++        q.extend_from_slice(label.as_bytes());
++    }
++    q.push(0);
++    // QTYPE A, QCLASS IN.
++    q.extend_from_slice(&[0, 1, 0, 1]);
++    Some(q)
++}
++
++/// Skips a (possibly compressed) name; the offset after it.
++fn skip_name(p: &[u8], mut i: usize) -> Option<usize> {
++    for _ in 0..128 {
++        let len = *p.get(i)?;
++        match len {
++            0 => return Some(i + 1),
++            l if l & 0xC0 == 0xC0 => return Some(i + 2).filter(|e| *e <= p.len()),
++            l if l & 0xC0 == 0 => i += 1 + usize::from(l),
++            _ => return None,
++        }
++    }
++    None
++}
++
++/// The A records in a reply to `query(id, …)`, or none if it is not one
++/// (another id, an error code, truncated, malformed).
++pub fn answers(id: u16, p: &[u8]) -> Vec<Ipv4Addr> {
++    let parse = || -> Option<Vec<Ipv4Addr>> {
++        if p.len() < 12
++            || u16::from_be_bytes([p[0], p[1]]) != id
++            || p[2] & 0x80 == 0
++            || p[3] & 0x0F != 0
++        {
++            return None;
++        }
++        let qd = u16::from_be_bytes([p[4], p[5]]);
++        let an = u16::from_be_bytes([p[6], p[7]]);
++        let mut i = 12;
++        for _ in 0..qd {
++            i = skip_name(p, i)? + 4;
++        }
++        let mut out = Vec::new();
++        for _ in 0..an {
++            i = skip_name(p, i)?;
++            let h = p.get(i..i + 10)?;
++            let (kind, class) = (
++                u16::from_be_bytes([h[0], h[1]]),
++                u16::from_be_bytes([h[2], h[3]]),
++            );
++            let len = usize::from(u16::from_be_bytes([h[8], h[9]]));
++            let data = p.get(i + 10..i + 10 + len)?;
++            if kind == 1 && class == 1 && len == 4 {
++                out.push(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
++            }
++            i += 10 + len;
++        }
++        Some(out)
++    };
++    parse().unwrap_or_default()
++}
++
++/// The first usable answer, if any.
++pub fn first_usable(addrs: &[Ipv4Addr]) -> Option<Ipv4Addr> {
++    addrs.iter().copied().find(|a| usable(*a))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn names_worth_looking_up() {
++        assert_eq!(
++            lookup_name("Server.Example.com."),
++            Some("server.example.com".into())
++        );
++        assert_eq!(
++            lookup_name("bücher.example"),
++            Some("xn--bcher-kva.example".into())
++        );
++        assert_eq!(lookup_name("1.2.3.4"), None);
++        assert_eq!(lookup_name("[2001:db8::1]"), None);
++        assert_eq!(lookup_name("localhost"), None);
++        assert_eq!(lookup_name("printer.local"), None);
++        assert_eq!(lookup_name(""), None);
++        assert_eq!(lookup_name("a..b"), None);
++        assert_eq!(lookup_name("bad name.com"), None);
++    }
++
++    #[test]
++    fn filtering_answers_are_not_servers() {
++        for bad in [
++            "10.10.34.35",
++            "10.10.34.36",
++            "192.168.1.1",
++            "172.20.0.1",
++            "100.64.1.1",
++            "127.0.0.1",
++            "169.254.1.1",
++            "0.0.0.0",
++            "224.0.0.1",
++            "255.255.255.255",
++            "240.0.0.1",
++        ] {
++            assert!(!usable(bad.parse().unwrap()), "{bad}");
++        }
++        for good in [
++            "104.16.1.1",
++            "8.8.8.8",
++            "5.160.0.1",
++            "172.32.0.1",
++            "100.128.0.1",
++        ] {
++            assert!(usable(good.parse().unwrap()), "{good}");
++        }
++        let poisoned: Vec<Ipv4Addr> = vec![
++            "10.10.34.35".parse().unwrap(),
++            "104.16.1.1".parse().unwrap(),
++        ];
++        assert_eq!(first_usable(&poisoned), Some("104.16.1.1".parse().unwrap()));
++        assert_eq!(first_usable(&poisoned[..1]), None);
++    }
++
++    /// A reply as a resolver sends it: the question echoed, then answers
++    /// whose names point back at it (compression), a CNAME among them.
++    fn reply(id: u16, rcode: u8, answers: &[(u16, &[u8])]) -> Vec<u8> {
++        let mut p = query(id, "a.example.com").unwrap();
++        p[2] = 0x81;
++        p[3] = 0x80 | rcode;
++        p[7] = answers.len() as u8;
++        for (kind, data) in answers {
++            p.extend_from_slice(&[0xC0, 12]);
++            p.extend_from_slice(&kind.to_be_bytes());
++            p.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
++            p.extend_from_slice(&(data.len() as u16).to_be_bytes());
++            p.extend_from_slice(data);
++        }
++        p
++    }
++
++    #[test]
++    fn reads_a_records_from_a_reply() {
++        let cname: &[u8] = &[3, b'c', b'd', b'n', 0xC0, 14];
++        let p = reply(
++            0x1234,
++            0,
++            &[(5, cname), (1, &[10, 10, 34, 35]), (1, &[104, 16, 1, 1])],
++        );
++        assert_eq!(
++            answers(0x1234, &p),
++            vec![Ipv4Addr::new(10, 10, 34, 35), Ipv4Addr::new(104, 16, 1, 1)]
++        );
++    }
++
++    #[test]
++    fn refuses_what_is_not_our_answer() {
++        let p = reply(7, 0, &[(1, &[1, 2, 3, 4])]);
++        assert!(answers(8, &p).is_empty(), "another id");
++        assert!(
++            answers(7, &reply(7, 3, &[(1, &[1, 2, 3, 4])])).is_empty(),
++            "NXDOMAIN"
++        );
++        assert!(answers(7, &p[..p.len() - 2]).is_empty(), "truncated");
++        assert!(
++            answers(7, &query(7, "a.example.com").unwrap()).is_empty(),
++            "a query, not a reply"
++        );
++        assert!(answers(7, &[0xFF; 40]).is_empty(), "garbage");
++        // A pointer loop must not hang.
++        let mut l = reply(7, 0, &[]);
++        l[7] = 1;
++        l.extend_from_slice(&[0xC0, (l.len()) as u8]);
++        assert!(answers(7, &l).is_empty());
++    }
++
++    #[test]
++    fn builds_a_query() {
++        let q = query(0xBEEF, "a.bc").unwrap();
++        assert_eq!(
++            q,
++            [0xBE, 0xEF, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 2, b'b', b'c', 0, 0, 1, 0, 1]
++        );
++        assert!(query(1, &format!("{}.com", "x".repeat(64))).is_none());
++    }
++}
+diff --git a/crates/geek-config/src/lib.rs b/crates/geek-config/src/lib.rs
+index 5a25605..09be442 100644
+--- a/crates/geek-config/src/lib.rs
++++ b/crates/geek-config/src/lib.rs
+@@ -3,6 +3,7 @@
+ //! rule here is unit-tested.
+ 
+ mod cdn;
++pub mod endpoint;
+ mod geo;
+ mod import;
+ mod link;
+diff --git a/crates/geek-config/src/link.rs b/crates/geek-config/src/link.rs
+index 385833b..7d2bd01 100644
+--- a/crates/geek-config/src/link.rs
++++ b/crates/geek-config/src/link.rs
+@@ -205,16 +205,34 @@ impl Server {
+             "tag": tag,
+             "protocol": protocol,
+             "settings": settings,
+-            "streamSettings": self.stream_settings(),
++            "streamSettings": self.stream_settings(address_override.is_some_and(|a| a != self.address)),
+         })
+     }
+ 
+-    fn stream_settings(&self) -> Value {
++    /// The name the server expects in Host (and gRPC's authority): the
++    /// link's host, else its SNI, else its own address when that is a name.
++    /// With the address swapped for an IP, the core would otherwise send
++    /// the IP, which a CDN or a virtual host refuses.
++    fn authority(&self) -> String {
++        [&self.host, &self.sni, &self.address]
++            .into_iter()
++            .find(|v| !v.is_empty())
++            .filter(|v| v.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err())
++            .cloned()
++            .unwrap_or_default()
++    }
++
++    /// `overridden`: the outbound dials another address than the link's.
++    fn stream_settings(&self, overridden: bool) -> Value {
+         let p = &self.params;
+         let mut s = serde_json::Map::new();
+         s.insert("network".into(), Value::from(self.network.as_str()));
+         s.insert("security".into(), Value::from(self.security.as_str()));
+-        let host = if self.host.is_empty() { self.sni.clone() } else { self.host.clone() };
++        let host = match (self.host.is_empty(), self.sni.is_empty()) {
++            (false, _) => self.host.clone(),
++            (true, false) => self.sni.clone(),
++            (true, true) => self.authority(),
++        };
+         match self.network.as_str() {
+             "ws" => {
+                 s.insert("wsSettings".into(), serde_json::json!({ "path": or_slash(&self.path), "host": host }));
+@@ -232,7 +250,14 @@ impl Server {
+             "grpc" => {
+                 s.insert(
+                     "grpcSettings".into(),
+-                    serde_json::json!({ "serviceName": p.service_name, "multiMode": p.mode == "multi" }),
++                    {
++                        let mut g = serde_json::json!({ "serviceName": p.service_name, "multiMode": p.mode == "multi" });
++                        let authority = self.authority();
++                        if overridden && !authority.is_empty() {
++                            g["authority"] = Value::from(authority);
++                        }
++                        g
++                    },
+                 );
+             }
+             "tcp" if p.header_type == "http" => {
+diff --git a/crates/geek-config/src/tests.rs b/crates/geek-config/src/tests.rs
+index bcaa3b4..4609757 100644
+--- a/crates/geek-config/src/tests.rs
++++ b/crates/geek-config/src/tests.rs
+@@ -455,3 +455,22 @@ fn ads_list_is_in_the_shipped_geo_file() {
+     let ads = crate::site_rules(&file, "category-ads-all").unwrap();
+     assert!(ads.domain_suffix.len() + ads.domain.len() > 100);
+ }
++
++#[test]
++fn an_ip_override_keeps_the_name_in_host_and_authority() {
++    // No host, no sni, no TLS: only the address names the server.
++    let ws = Server::parse("vless://11111111-2222-3333-4444-555555555555@cdn.example.com:80?type=ws&path=%2Fw#ws").unwrap();
++    let o = ws.outbound("proxy", Some("104.16.1.1"));
++    assert_eq!(o["settings"]["vnext"][0]["address"], "104.16.1.1");
++    assert_eq!(o["streamSettings"]["wsSettings"]["host"], "cdn.example.com");
++    // gRPC: authority only when the address was swapped.
++    let g = Server::parse("vless://11111111-2222-3333-4444-555555555555@g.example.com:443?type=grpc&security=tls&serviceName=svc&sni=front.example.com#g").unwrap();
++    assert_eq!(g.outbound("proxy", Some("104.16.1.1"))["streamSettings"]["grpcSettings"]["authority"], "front.example.com");
++    assert!(g.outbound("proxy", None)["streamSettings"]["grpcSettings"].get("authority").is_none());
++    // A link that is already an IP has no name to keep.
++    let ip = Server::parse("vless://11111111-2222-3333-4444-555555555555@5.6.7.8:80?type=ws#ip").unwrap();
++    assert_eq!(ip.outbound("proxy", Some("5.6.7.8"))["streamSettings"]["wsSettings"]["host"], "");
++    // An explicit host still wins.
++    let h = Server::parse("vless://11111111-2222-3333-4444-555555555555@a.example.com:80?type=ws&host=b.example.com#h").unwrap();
++    assert_eq!(h.outbound("proxy", Some("1.2.3.4"))["streamSettings"]["wsSettings"]["host"], "b.example.com");
++}
+diff --git a/crates/geek-netplat/src/lib.rs b/crates/geek-netplat/src/lib.rs
+index 9424f30..a99b9c0 100644
+--- a/crates/geek-netplat/src/lib.rs
++++ b/crates/geek-netplat/src/lib.rs
+@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
+ 
+ mod proxy;
+ 
+-pub use proxy::{apply_system_proxy, restore_system_proxy, Snapshot};
++pub use proxy::{apply_system_proxy, apply_system_proxy_journaled, restore_system_proxy, ProxyJournal, Snapshot};
+ 
+ /// Where the system proxy should point.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/crates/geek-netplat/src/proxy.rs b/crates/geek-netplat/src/proxy.rs
+index 78e2853..02209e1 100644
+--- a/crates/geek-netplat/src/proxy.rs
++++ b/crates/geek-netplat/src/proxy.rs
+@@ -31,8 +31,18 @@ pub struct MacService {
+ }
+ 
+ /// Points the system proxy at GeekVPN's local ports and returns what was there.
++/// A change that fails half-way is undone before the error is returned.
+ pub fn apply_system_proxy(spec: &ProxySpec) -> Result<Snapshot, NetError> {
+-    imp::apply(spec)
++    apply_with(&System, spec, None)
++}
++
++/// As [`apply_system_proxy`], but what was there is on disk in `journal`
++/// before anything changes, so a crash at any point can be undone on the
++/// next start. A journal already on disk is the user's own settings from an
++/// earlier run that was never undone: it is kept, and returned, rather than
++/// replaced by a reading that may already be GeekVPN's.
++pub fn apply_system_proxy_journaled(spec: &ProxySpec, journal: &ProxyJournal) -> Result<Snapshot, NetError> {
++    apply_with(&System, spec, Some(journal))
+ }
+ 
+ /// Puts back what `apply_system_proxy` replaced.
+@@ -40,6 +50,113 @@ pub fn restore_system_proxy(snapshot: &Snapshot) -> Result<(), NetError> {
+     imp::restore(snapshot)
+ }
+ 
++/// One platform's proxy settings: read, change, put back.
++trait Backend {
++    fn read(&self, spec: &ProxySpec) -> Result<Snapshot, NetError>;
++    fn write(&self, spec: &ProxySpec, before: &Snapshot) -> Result<(), NetError>;
++    fn restore(&self, snapshot: &Snapshot) -> Result<(), NetError>;
++}
++
++struct System;
++
++impl Backend for System {
++    fn read(&self, spec: &ProxySpec) -> Result<Snapshot, NetError> {
++        imp::read(spec)
++    }
++    fn write(&self, spec: &ProxySpec, before: &Snapshot) -> Result<(), NetError> {
++        imp::write(spec, before)
++    }
++    fn restore(&self, snapshot: &Snapshot) -> Result<(), NetError> {
++        imp::restore(snapshot)
++    }
++}
++
++fn apply_with(b: &dyn Backend, spec: &ProxySpec, journal: Option<&ProxyJournal>) -> Result<Snapshot, NetError> {
++    let read = b.read(spec)?;
++    let original = match journal {
++        Some(j) => j.keep(&read)?,
++        None => read.clone(),
++    };
++    if let Err(e) = b.write(spec, &read) {
++        // Half-applied: put back the user's settings now, not at next start.
++        if b.restore(&original).is_ok() {
++            if let Some(j) = journal {
++                j.clear();
++            }
++        }
++        return Err(e);
++    }
++    Ok(original)
++}
++
++/// The user's proxy settings on disk while GeekVPN has changed them.
++pub struct ProxyJournal(std::path::PathBuf);
++
++impl ProxyJournal {
++    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
++        Self(path.into())
++    }
++
++    /// The saved settings, if a run left some (an unreadable file reads as
++    /// none, since nothing can be restored from it).
++    pub fn load(&self) -> Option<Snapshot> {
++        std::fs::read(&self.0).ok().and_then(|b| serde_json::from_slice(&b).ok())
++    }
++
++    /// Saves `snapshot` unless settings are already saved; what is saved
++    /// either way comes back.
++    fn keep(&self, snapshot: &Snapshot) -> Result<Snapshot, NetError> {
++        if let Some(old) = self.load() {
++            return Ok(old);
++        }
++        self.write(snapshot)?;
++        Ok(snapshot.clone())
++    }
++
++    /// Atomic: a temporary file, flushed to disk, then renamed over the
++    /// journal, readable by the user only. A power cut leaves the old file
++    /// or the new one, never half of one.
++    fn write(&self, snapshot: &Snapshot) -> Result<(), NetError> {
++        use std::io::Write;
++        let fail = |e: std::io::Error| NetError::Failed(format!("proxy journal: {e}"));
++        if let Some(dir) = self.0.parent() {
++            std::fs::create_dir_all(dir).map_err(fail)?;
++        }
++        let tmp = self.0.with_extension("tmp");
++        let bytes = serde_json::to_vec(snapshot).map_err(|e| NetError::Failed(e.to_string()))?;
++        let mut opts = std::fs::OpenOptions::new();
++        opts.write(true).create(true).truncate(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            opts.mode(0o600);
++        }
++        let mut f = opts.open(&tmp).map_err(fail)?;
++        f.write_all(&bytes).map_err(fail)?;
++        f.sync_all().map_err(fail)?;
++        drop(f);
++        std::fs::rename(&tmp, &self.0).map_err(fail)
++    }
++
++    /// The settings were put back: nothing left to undo.
++    pub fn clear(&self) {
++        let _ = std::fs::remove_file(&self.0);
++    }
++
++    /// Puts back saved settings, if any. The journal goes only once that
++    /// worked, so a failure is tried again at the next start. Ok(false):
++    /// there was nothing to do.
++    pub fn restore(&self) -> Result<bool, NetError> {
++        let Some(s) = self.load() else {
++            self.clear();
++            return Ok(false);
++        };
++        restore_system_proxy(&s)?;
++        self.clear();
++        Ok(true)
++    }
++}
++
+ #[cfg(any(target_os = "linux", test))]
+ pub(crate) mod linux_values {
+     use crate::{ProxySpec, BYPASS};
+@@ -103,40 +220,51 @@ mod imp {
+         run("gsettings", &["list-keys", "org.gnome.system.proxy"]).is_ok()
+     }
+ 
+-    pub fn apply(spec: &ProxySpec) -> Result<Snapshot, NetError> {
++    pub fn read(spec: &ProxySpec) -> Result<Snapshot, NetError> {
+         if desktop().contains("KDE") {
+             if let Some(tool) = kde_tool() {
+                 let read = tool.replace("write", "read");
+-                let values = linux_values::kde(spec);
+-                let before = values
++                let before = linux_values::kde(spec)
+                     .iter()
+                     .map(|(k, _)| {
+                         let v = run(&read, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", k]).ok();
+                         (k.clone(), v.filter(|s| !s.is_empty()))
+                     })
+                     .collect();
+-                for (k, v) in &values {
+-                    run(tool, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", k, v])?;
+-                }
+-                kde_notify();
+                 return Ok(Snapshot::Kde { tool: tool.into(), values: before });
+             }
+         }
+         if has_gnome_schema() {
+-            let values = linux_values::gnome(spec);
+-            let before = values
++            let before = linux_values::gnome(spec)
+                 .iter()
+                 .map(|(s, k, _)| Ok((s.clone(), k.clone(), run("gsettings", &["get", s, k])?)))
+                 .collect::<Result<Vec<_>, NetError>>()?;
+-            // Mode last: the ports must be right before anything uses them.
+-            for (s, k, v) in values.iter().rev() {
+-                run("gsettings", &["set", s, k, v])?;
+-            }
+             return Ok(Snapshot::Gnome { values: before });
+         }
+         Err(NetError::Unsupported)
+     }
+ 
++    /// Changes the backend `before` was read from.
++    pub fn write(spec: &ProxySpec, before: &Snapshot) -> Result<(), NetError> {
++        match before {
++            Snapshot::Kde { tool, .. } => {
++                for (k, v) in &linux_values::kde(spec) {
++                    run(tool, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", k, v])?;
++                }
++                kde_notify();
++                Ok(())
++            }
++            Snapshot::Gnome { .. } => {
++                // Mode last: the ports must be right before anything uses them.
++                for (s, k, v) in linux_values::gnome(spec).iter().rev() {
++                    run("gsettings", &["set", s, k, v])?;
++                }
++                Ok(())
++            }
++            _ => Err(NetError::Unsupported),
++        }
++    }
++
+     pub fn restore(snapshot: &Snapshot) -> Result<(), NetError> {
+         match snapshot {
+             Snapshot::Gnome { values } => {
+@@ -195,8 +323,8 @@ mod imp {
+         }
+     }
+ 
+-    pub fn apply(spec: &ProxySpec) -> Result<Snapshot, NetError> {
+-        let k = key(true)?;
++    pub fn read(_: &ProxySpec) -> Result<Snapshot, NetError> {
++        let k = key(false)?;
+         let mut before = Vec::new();
+         for name in DWORDS {
+             before.push((name.to_string(), k.get_value::<u32, _>(name).ok().map(RegValue::Dword)));
+@@ -204,6 +332,11 @@ mod imp {
+         for name in STRINGS {
+             before.push((name.to_string(), k.get_value::<String, _>(name).ok().map(RegValue::Str)));
+         }
++        Ok(Snapshot::Windows { values: before })
++    }
++
++    pub fn write(spec: &ProxySpec, _: &Snapshot) -> Result<(), NetError> {
++        let k = key(true)?;
+         let server = format!(
+             "http={h}:{p};https={h}:{p};socks={h}:{s}",
+             h = ProxySpec::HOST,
+@@ -218,7 +351,7 @@ mod imp {
+         let _ = k.delete_value("AutoConfigURL");
+         k.set_value("ProxyEnable", &1u32).map_err(err)?;
+         notify();
+-        Ok(Snapshot::Windows { values: before })
++        Ok(())
+     }
+ 
+     pub fn restore(snapshot: &Snapshot) -> Result<(), NetError> {
+@@ -266,7 +399,7 @@ mod imp {
+             .collect())
+     }
+ 
+-    fn read(service: &str, kind: &str) -> (bool, String, String) {
++    fn read_one(service: &str, kind: &str) -> (bool, String, String) {
+         let text = ns(&[&format!("-get{kind}"), service]).unwrap_or_default();
+         let field = |k: &str| {
+             text.lines()
+@@ -276,13 +409,13 @@ mod imp {
+         (field("Enabled:") == "Yes", field("Server:"), field("Port:"))
+     }
+ 
+-    pub fn apply(spec: &ProxySpec) -> Result<Snapshot, NetError> {
++    pub fn read(_: &ProxySpec) -> Result<Snapshot, NetError> {
+         let mut saved = Vec::new();
+         for s in services()? {
+             let proxies = KINDS
+                 .iter()
+                 .map(|k| {
+-                    let (on, host, port) = read(&s, k);
++                    let (on, host, port) = read_one(&s, k);
+                     (k.to_string(), on, host, port)
+                 })
+                 .collect();
+@@ -293,8 +426,16 @@ mod imp {
+                 .filter(|l| !l.is_empty() && !l.starts_with("There aren't"))
+                 .map(String::from)
+                 .collect();
+-            saved.push(MacService { name: s.clone(), proxies, bypass });
++            saved.push(MacService { name: s, proxies, bypass });
++        }
++        Ok(Snapshot::Macos { services: saved })
++    }
+ 
++    /// Every service `before` saved, so a restore puts back all it changed.
++    pub fn write(spec: &ProxySpec, before: &Snapshot) -> Result<(), NetError> {
++        let Snapshot::Macos { services } = before else { return Err(NetError::Unsupported) };
++        for svc in services {
++            let s = &svc.name;
+             let http = spec.http_port.to_string();
+             let socks = spec.socks_port.to_string();
+             ns(&["-setwebproxy", &s, ProxySpec::HOST, &http])?;
+@@ -304,7 +445,7 @@ mod imp {
+             args.extend(BYPASS.iter().copied());
+             ns(&args)?;
+         }
+-        Ok(Snapshot::Macos { services: saved })
++        Ok(())
+     }
+ 
+     pub fn restore(snapshot: &Snapshot) -> Result<(), NetError> {
+@@ -333,7 +474,10 @@ mod imp {
+ mod imp {
+     use super::Snapshot;
+     use crate::{NetError, ProxySpec};
+-    pub fn apply(_: &ProxySpec) -> Result<Snapshot, NetError> {
++    pub fn read(_: &ProxySpec) -> Result<Snapshot, NetError> {
++        Err(NetError::Unsupported)
++    }
++    pub fn write(_: &ProxySpec, _: &Snapshot) -> Result<(), NetError> {
+         Err(NetError::Unsupported)
+     }
+     pub fn restore(_: &Snapshot) -> Result<(), NetError> {
+@@ -364,6 +508,126 @@ mod tests {
+         assert_eq!(get("socksProxy"), "socks://127.0.0.1 10808");
+     }
+ 
++    use std::cell::RefCell;
++
++    /// A proxy setting in memory: "user" until written, then "geek".
++    struct Fake {
++        now: RefCell<String>,
++        fail_write: bool,
++        fail_restore: bool,
++        /// What `now` looked like when the journal was read during write.
++        journal_at_write: RefCell<Option<Option<Snapshot>>>,
++        journal: Option<std::path::PathBuf>,
++    }
++
++    fn snap(v: &str) -> Snapshot {
++        Snapshot::Windows { values: vec![("ProxyServer".into(), Some(RegValue::Str(v.into())))] }
++    }
++
++    impl Fake {
++        fn new(now: &str) -> Self {
++            Fake { now: RefCell::new(now.into()), fail_write: false, fail_restore: false, journal_at_write: RefCell::new(None), journal: None }
++        }
++    }
++
++    impl Backend for Fake {
++        fn read(&self, _: &ProxySpec) -> Result<Snapshot, NetError> {
++            Ok(snap(&self.now.borrow()))
++        }
++        fn write(&self, _: &ProxySpec, _: &Snapshot) -> Result<(), NetError> {
++            *self.journal_at_write.borrow_mut() = Some(self.journal.as_ref().map(|p| ProxyJournal::new(p).load()).unwrap_or(None));
++            // Half of the change lands, then it fails.
++            *self.now.borrow_mut() = "geek".into();
++            if self.fail_write {
++                return Err(NetError::Failed("half-way".into()));
++            }
++            Ok(())
++        }
++        fn restore(&self, s: &Snapshot) -> Result<(), NetError> {
++            if self.fail_restore {
++                return Err(NetError::Failed("restore".into()));
++            }
++            let Snapshot::Windows { values } = s else { unreachable!() };
++            let Some(RegValue::Str(v)) = &values[0].1 else { unreachable!() };
++            *self.now.borrow_mut() = v.clone();
++            Ok(())
++        }
++    }
++
++    fn temp_journal(name: &str) -> std::path::PathBuf {
++        let dir = std::env::temp_dir().join(format!("geek-netplat-{}-{name}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        dir.join("proxy-snapshot.json")
++    }
++
++    const SPEC: ProxySpec = ProxySpec { http_port: 10809, socks_port: 10808 };
++
++    #[test]
++    fn the_journal_is_on_disk_before_anything_changes() {
++        let path = temp_journal("before");
++        let mut b = Fake::new("user");
++        b.journal = Some(path.clone());
++        let j = ProxyJournal::new(&path);
++        assert_eq!(apply_with(&b, &SPEC, Some(&j)).unwrap(), snap("user"));
++        assert_eq!(*b.journal_at_write.borrow(), Some(Some(snap("user"))));
++        assert_eq!(j.load(), Some(snap("user")));
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
++        }
++        assert!(!path.with_extension("tmp").exists());
++    }
++
++    #[test]
++    fn a_change_that_fails_half_way_is_undone_and_forgotten() {
++        let path = temp_journal("halfway");
++        let mut b = Fake::new("user");
++        b.fail_write = true;
++        let j = ProxyJournal::new(&path);
++        assert!(apply_with(&b, &SPEC, Some(&j)).is_err());
++        assert_eq!(*b.now.borrow(), "user");
++        assert_eq!(j.load(), None);
++        // Without a journal too.
++        let mut b = Fake::new("user");
++        b.fail_write = true;
++        assert!(apply_with(&b, &SPEC, None).is_err());
++        assert_eq!(*b.now.borrow(), "user");
++    }
++
++    #[test]
++    fn an_undo_that_fails_keeps_the_journal_for_the_next_start() {
++        let path = temp_journal("undo");
++        let mut b = Fake::new("user");
++        b.fail_write = true;
++        b.fail_restore = true;
++        let j = ProxyJournal::new(&path);
++        assert!(apply_with(&b, &SPEC, Some(&j)).is_err());
++        assert_eq!(j.load(), Some(snap("user")));
++    }
++
++    #[test]
++    fn the_first_snapshot_wins_over_geekvpns_own_settings() {
++        // A crashed run left the user's settings saved and GeekVPN's live.
++        let path = temp_journal("first");
++        let j = ProxyJournal::new(&path);
++        j.write(&snap("user")).unwrap();
++        let b = Fake::new("geek");
++        assert_eq!(apply_with(&b, &SPEC, Some(&j)).unwrap(), snap("user"));
++        assert_eq!(j.load(), Some(snap("user")));
++    }
++
++    #[test]
++    fn a_broken_journal_is_not_restored_and_is_replaced() {
++        let path = temp_journal("broken");
++        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++        std::fs::write(&path, b"{half").unwrap();
++        let j = ProxyJournal::new(&path);
++        assert_eq!(j.load(), None);
++        assert!(!j.restore().unwrap());
++        assert!(!path.exists());
++    }
++
+     #[test]
+     fn snapshots_survive_the_disk() {
+         let s = Snapshot::Windows { values: vec![("ProxyEnable".into(), Some(RegValue::Dword(0))), ("AutoConfigURL".into(), None)] };
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 3e42d25..ee3df02 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -118,6 +118,13 @@ trait NetworkMonitor { fn current(&self) -> NetworkId; fn subscribe(&self) -> Re
+ ### بازیابی بعد از کرش
+ helper یک فایل state (`/var/lib/geekvpn/state.json`، `%ProgramData%\GeekVPN\state.json`) نگه می‌دارد: پروکسی قبلی، وضعیت Kill Switch، PID‌ها. در شروع، اگر state کثیف باشد: پروکسی قبلی برمی‌گردد، و Kill Switch **فقط اگر کاربر حالت «سخت‌گیر» را زده باشد** فعال می‌ماند؛ وگرنه آزاد می‌شود تا اینترنت کاربر بعد از کرش قفل نماند.
+ 
++پروکسی سیستم (حالت پروکسی) در خود اپ ژورنال می‌شود (`proxy-snapshot.json` در پوشه‌ی داده‌ی اپ، `geek-netplat::ProxyJournal`):
++- تنظیم کاربر **قبل از** هر تغییر خوانده و اتمیک ذخیره می‌شود (فایل موقت، fsync، rename، مجوز 0600).
++- اگر تغییر وسط کار خطا بدهد، همان لحظه برمی‌گردد.
++- ژورنالی که از اجرای قبلی مانده جایگزین نمی‌شود («اولین اسنپ‌شات برنده»)، چون خواندن فعلی ممکن است تنظیم خود GeekVPN باشد.
++- ژورنال فقط بعد از بازگردانی موفق پاک می‌شود. بازگردانی ناموفق در شروع بعدی دوباره امتحان می‌شود.
++- محدودیت: روی ویندوز `AutoDetect` و `DefaultConnectionSettings` در اسنپ‌شات نیستند.
++
+ ---
+ 
+ ## ۴. قرارداد با بک‌اند
+@@ -344,6 +351,12 @@ GeekVPN-Desktop/
+   - sing-box تصمیم مسیر را می‌گیرد: ایران مستقیم، شبکه‌ی محلی مستقیم، و تونل برنامه‌ای.
+   - اتصال‌های خود geekcore با قانون `process_path` مستقیم می‌روند تا تونل خودش را تغذیه نکند.
+   - DNS از داخل تونل حل می‌شود (DoH روی 1.1.1.1). دامنه‌های ایران و DNS خود geekcore از resolver محلی می‌روند.
++- **آدرس خود سرور** (هر دو حالت، `endpoint.rs`): قبل از تست و اتصال، نام سرور اول از resolverهای خارجی (8.8.8.8، 1.1.1.1، 9.9.9.9) و بعد از داخلی‌ها پرسیده می‌شود. هر گروه هم‌زمان پرسیده می‌شود و ۱.۵ ثانیه وقت دارد. جواب خصوصی، CGNAT، loopback یا multicast (مثل 10.10.34.x فیلترینگ) پذیرفته نمی‌شود.
++  - IP عمومی به‌دست‌آمده آدرسِ dial می‌شود. SNI و Host (و authority در gRPC) همان نام می‌مانند.
++  - مسیر bypass حالت TUN هم همین IP را می‌گیرد.
++  - اگر هیچ جواب قابل‌استفاده‌ای نیاید، مثل قبل خود هسته نام را resolve می‌کند.
++  - کش: ۳۰ دقیقه، جواب منفی ۲ دقیقه.
++- **پورت محلی**: اگر 10808 یا 10809 دست برنامه‌ی دیگری باشد، اتصال روی پورت آزاد دیگری بالا می‌آید، تنظیم عوض نمی‌شود، و یادداشت وضعیتِ «وصل» پورت‌های این نشست را می‌گوید.
+ - **فهرست ایران یکی است**: sing-box 1.12+ فایل‌های geo ایکس‌ری را نمی‌خواند. اپ `geoip:ir` و `geosite:category-ir` را از همان `geoip.dat` و `geosite.dat` که همراه دارد بیرون می‌کشد (پارسر protobuf کوچک در `geek-config`) و inline به sing-box می‌دهد. پس «هوشمند» در هر دو حالت با یک داده مسیر می‌دهد.
+   - تغییر نسبت به طرح فاز ۰: در حالت پروکسی سیستم هنوز Xray مسیر را تعیین می‌کند (فاز ۳a) و در حالت TUN، sing-box.
+ - **Kill Switch** فقط در حالت TUN است، همان‌طور که در طراحی آمده. چیزی که بیرون می‌رود: loopback، کارت TUN، اتصال‌های خود sing-box، DHCP و در صورت اجازه شبکه‌ی محلی. بقیه بسته است. اتصال‌های sing-box در هر سیستم‌عامل این‌طور شناخته می‌شوند:
+diff --git a/reviews/nexustun/report.md b/reviews/nexustun/report.md
+new file mode 100644
+index 0000000..9ae7c82
+--- /dev/null
++++ b/reviews/nexustun/report.md
+@@ -0,0 +1,221 @@
++# بازبینی NexusTun و نقشهٔ انتقال به GeekVPN-Desktop
++
++> وضعیت سند: **فاز A — یافته‌های اولیه** (۲۰۲۶-۱۲-۲۷). فاز B هنوز شروع نشده و منتظر تأیید مالک است.
++> هر ارجاع به NexusTun نسبت به کامیت `4e7ffaa2ef32b725553316fe084c2c3b7ca5cee8` است (همان کامیتی که در پرامپت آمده).
++> ارجاع‌های GeekVPN نسبت به برنچ `claude/beautiful-gates-mq59gh` در کامیت `1ed9456` است (main + PR #52).
++> دستورهای اجراشده و خروجی‌شان: `reviews/nexustun/tests/validation.txt`.
++
++## ۰. محدودیت‌های این بازبینی (صادقانه)
++
++- **dotnet نصب نیست** (`which dotnet` → چیزی پیدا نشد). تست‌های NexusTun **اجرا نشدند**؛ همهٔ داوری‌ها دربارهٔ NexusTun از خواندن کد است. دستور بازتولید روی ویندوز: `dotnet test src/NexusTun.Core.Tests`.
++- محیط من لینوکس است. هیچ فیلتر WFP، رجیستری یا netsh واقعاً اجرا نشد. رفتار «در زمان اجرا» در هر دو پروژه برای ویندوز **تأییدنشده** است، مگر جایی که صریحاً گفته شده.
++- کلون NexusTun فقط خوانده شد و دست نخورد: `/tmp/claude-0/s/339608059440/scratchpad/ref/nexustun`.
++
++## ۱. مشخصات واقعی NexusTun
++
++| مورد | مقدار مشاهده‌شده |
++|---|---|
++| کامیت | `4e7ffaa` (۲۰۲۶-۱۲-۲۶) «Detect tunnel strictly by IP/DNS instead of flag remark» |
++| مجوز | GPL-3.0 (فایل `LICENSE`) |
++| تعداد فایل‌ها | ۳۲۵ |
++| `src/NexusTun.Core` | ۲۰ فایل، **۴٬۲۰۲ خط** .cs (پرامپت حدود ۳٬۱۰۰ خط گفته بود؛ عدد فعلی بیشتر است) |
++| `src/NexusTun.Desktop` | ۴۲ فایل، ۹٬۲۲۱ خط cs+xaml |
++| `src/ServiceLib` (از v2rayN) | ۲۲۹ فایل، ۴۲٬۵۵۹ خط — بیشتر حجم پروژه |
++| `src/ServiceLib.UdpTest` | ۹ فایل، ۸۶۳ خط |
++| تست‌ها | `NexusTun.Core.Tests`: ۵ فایل، **۳۰ تست** (۱۷ + ۴ + ۳ + ۳ + ۳)، TUnit |
++| CI | **ندارد** (`.github` وجود ندارد) |
++| زنجیرهٔ تأمین | `scripts/fetch-assets.ps1` نسخهٔ `latest` را می‌گیرد، بدون pin و بدون checksum (پایین‌تر) |
++
++## ۲. قابلیت‌ها و کیفیت آن‌ها (با فایل:خط)
++
++مسیرها نسبت به `src/NexusTun.Core/` هستند، مگر خلافش گفته شود.
++
++### ۲.۱ Kill Switch با WFP — `TunKillSwitch.cs`
++
++- **چه می‌کند:** یک سشن WFP **داینامیک** متعلق به پروسهٔ دسکتاپ باز می‌کند (`:40` `Flags = 1` یعنی `FWPM_SESSION_FLAG_DYNAMIC`). یک sublayer با بیشترین وزن می‌سازد (`:46`).
++- **لایه‌ها** (GUIDها در `:13-20`، رمزگشایی من از روی مقدارهای شناخته‌شدهٔ WFP):
++  - `Packet4` و `Packet6` = `FWPM_LAYER_OUTBOUND_IPPACKET_V4` و `_V6`
++  - `Connect4` = `FWPM_LAYER_ALE_AUTH_CONNECT_V4`
++- **قاعده‌ها:**
++  - `:51` بلاک همهٔ بسته‌های خروجی v4 و v6 با وزن ۱.
++  - `:52` اجازهٔ loopback با وزن ۱۴.
++  - `:56` اجازهٔ بسته به **IP سرور**، برای هر پروسه.
++  - `:57` بلاک ALE برای اتصال‌های **جدید** به IP سرور.
++  - `:63` استثنای ALE فقط برای `xray.exe` و `sing-box.exe` به **IP + پورت سرور**.
++  - `:76-94` اجازه برای آداپتور TUN، با LUID، وقتی آداپتور بالا آمد.
++- **نقاط قوت:**
++  1. فیلتر در لایهٔ **بسته** هم هست، پس جریان‌هایی که قبل از فعال شدن ساخته شده‌اند هم قطع می‌شوند (کامنت `:54`). ALE فقط اتصال جدید را می‌بیند.
++  2. استثنای هسته فقط به **مقصد سرور** محدود است، نه همهٔ ترافیک هسته.
++  3. همهٔ تغییرها داخل تراکنش‌اند (`:115-128`).
++  4. آداپتور TUN بعداً و اتمیک جایگزین می‌شود (`:80-93`).
++  5. تست چیدمان structها برای x64 دارد (`NativeFilterLayoutMatchesWindowsX64`).
++- **ضعف‌ها و ریسک‌ها:**
++  - فقط سرور **IPv4** را می‌پذیرد (`:29-30`).
++  - **DHCP و LAN استثنا ندارند.** همهٔ بسته‌های غیر-loopback و غیر-TUN بلاک می‌شوند، پس تمدید lease روی جلسه‌های طولانی و چاپگر یا NAS محلی قطع می‌شوند. این از خواندن کد است و اجرا نشده.
++  - چون سشن داینامیک است، اگر برنامهٔ دسکتاپ کرش کند، قاعده‌ها **فوراً حذف می‌شوند** (fail-open)، یعنی نشت بعد از کرش. حالت strict یا ماندگار ندارد.
++  - Kill Switch با Split و Gaming **ناسازگار** است و بی‌صدا خاموش می‌شود: `NexusTunConnectionService.cs:100` و تست `LegacyGamingPathsMigrateAndKillSwitchDisablesSplitTunnel`.
++
++### ۲.۲ سیاست «Kill Switch فعال ⇒ fallback به Proxy ممنوع» — `NexusTunConnectionService.cs`
++
++- `:300` fallback به System Proxy فقط وقتی انجام می‌شود که `enableAutoTunFallback && !useTunKillSwitch`.
++- `:30` پیام هشدار مخصوص fallback.
++- **قوت:** اصل درستی است. وقتی کاربر Kill Switch خواسته، کاهش بی‌صدای پوشش ممنوع است.
++
++### ۲.۳ چرخهٔ پروفایل TUN — `TunAutoPilot.cs`
++
++- سه پروفایل پیش‌فرض (`:26-31`):
++  - sing-box mixed با MTU 1408
++  - sing-box gvisor با MTU 1280
++  - Xray TUN با MTU 1280
++- ترتیب (`:42-80`): تنظیم دستی کاربر، بعد پروفایل ذخیره‌شده، بعد بقیهٔ پیش‌فرض‌ها.
++- **قوت:** ایدهٔ «آخرین ترکیب موفق را اول امتحان کن» ارزشمند است.
++- **ضعف:**
++  - پروفایل ذخیره‌شده **برای کل PC** است، نه برای هر شبکه (`:24`، یک فایل). کلید هویت شبکه فقط در Gaming وجود دارد.
++  - `SaveWorkingProfile` اتمیک نیست و همهٔ خطاها را بی‌صدا قورت می‌دهد (`:96-102` `catch { }`).
++  - پروفایل وقتی ذخیره می‌شود که پینگ از داخل تونل موفق باشد (`NexusTunConnectionService.cs:262-286`). این شرط خوبی است.
++
++### ۲.۴ پشتیبان پروکسی سیستم — `WindowsProxyBackup.cs`
++
++- **پشتیبان قبل از تغییر و «اولین اسنپ‌شات برنده است»:** `:20` اگر پشتیبان هست، دوباره نوشته نمی‌شود. پس بعد از کرش، تنظیم اصلی کاربر با پروکسی خودِ برنامه جایگزین نمی‌شود.
++- **پوشش کامل‌تر** (`:11`): `ProxyEnable`، `ProxyServer`، `ProxyOverride`، `AutoConfigURL` و **`AutoDetect`**، به‌علاوهٔ همهٔ مقدارهای باینری زیر کلید `Connections` (`:24-26`، از جمله `DefaultConnectionSettings`).
++- نوشتن tmp و سپس Move (`:29-30`)، **بدون fsync**.
++- بازیابی، خبر دادن به WinINet و حذف پشتیبان فقط بعد از موفقیت (`:33-57`). تست: `BackupSurvivesFailureUntilSuccessfulRetry`.
++
++### ۲.۵ DNS هوشمند — `SmartDnsManager.cs`
++
++- **تغییر DNS کارت شبکه** با netsh (`:46-68`): فقط با دسترسی ادمین و فقط اگر پشتیبان قبلی وجود نداشته باشد. پشتیبان **قبل از** تغییر نوشته می‌شود (`:57-59`).
++- **بازیابی با راستی‌آزمایی:** بعد از بازیابی، مقدار DNS دوباره خوانده و مقایسه می‌شود (`:81-82`).
++- **پاک‌سازی کش:** `ipconfig /flushdns` (`:118`).
++- **قوت:** الگوی «ژورنال، تغییر، راستی‌آزمایی» و ارسال آرگومان با `ArgumentList` (بدون تزریق shell، `:153-156`).
++- **ضعف:**
++  - فقط IPv4.
++  - DNS ثابت روی کارت شبکه برای **همهٔ برنامه‌ها** عوض می‌شود. این تغییر سیستمیِ تهاجمی است.
++
++### ۲.۶ Resolve پیش‌ازاتصال دامنهٔ سرور — `EndpointDns.cs`
++
++- **دو ردهٔ resolver** (`:12-13`، `:30-71`): اول resolverهای خارجی (8.8.8.8، 1.1.1.1)، بعد داخلی (Shecan، Electro و…). هر رده ۲ ثانیه مهلت دارد و همهٔ resolverهای یک رده موازی پرسیده می‌شوند.
++- **رد کردن جواب‌های مسموم/خصوصی** (`:75-87`): 10/8، 172.16/12، 192.168/16، 169.254/16، 100.64/10 و آدرس‌های ≥224 رد می‌شوند. **این برای ایران مهم است:** فیلترینگ برای دامنه‌های مسدود جواب‌هایی در 10.10.34.0/24 برمی‌گرداند.
++- **حفظ SNI و Host:** وقتی آدرس به IP تبدیل می‌شود، اگر SNI خالی باشد دامنه در SNI می‌رود. Host برای ws/httpupgrade/xhttp و authority برای gRPC هم پر می‌شود (`:58-67`).
++- **پوشش تست:** `ForeignFirst`، `DomesticAfterInvalidAnswers`، `TimeoutFallsBack`، `NoAnswersPreservesDomain`، `LiteralDoesNotQuery`، `CancellationDoesNotFallBack`.
++- **ضعف:** پرس‌وجوها UDP/53 بدون رمزنگاری‌اند. خودِ پرس‌وجو دیده می‌شود، اما فقط دامنهٔ سرور را لو می‌دهد.
++
++### ۲.۷ پورت محلی آزاد — `NexusTunConnectionService.cs`
++
++- **انتخاب پورت:** یک بلوک پورت (`base..base+6`) بررسی می‌شود (`:161-167`، `:418-445`). اگر اشغال باشد، پورت موقت انتخاب و پیام داده می‌شود (`:115-119`، `:165`). تنظیم ذخیره‌شده تغییر نمی‌کند (تست `BusyProxyPortFallbackDoesNotChangeTheDefault`).
++- **تلاش دوباره:** اگر هسته بلافاصله بمیرد و پورت اشغال شده باشد، یک بار دیگر با پورت جدید تلاش می‌کند (`:357-364`).
++
++### ۲.۸ امنیت دریافت اشتراک — `NexusTunSubscriptionService.cs`
++
++- **ریدایرکت دستی و امن:** حداکثر ۵ تغییر مسیر (`:393-394`، `:441`، `:454-463`). `IsSafeRedirect` (`:414-430`) تنزل https به http و ریدایرکت به IP خصوصی را رد می‌کند.
++- **سقف حجم:** ۵ مگابایت.
++- **تست‌ها:** `SubscriptionRedirectBlocksDowngradeAndPrivateTargets` و `SubscriptionRejectsOversizedBody`.
++
++### ۲.۹ پروفایل Gaming — `GamingProfiles.cs`
++
++- **کلید هویت شبکه** (`:71-82`): `nic.Id|gateway|DnsSuffix|اولین Unicast` به‌علاوهٔ مشخصات سرور و گزینه‌ها، هش‌شده با SHA-256.
++- **انقضای حافظه:** هفت روز (`:93`).
++- **امتیاز کیفیت** (`:43-59`): jitter، spike و نرخ موفقیت.
++- **ضعف:** فایل‌ها tmp و سپس Move نوشته می‌شوند ولی fsync ندارند (`:103-104`)، و خطاها فقط لاگ می‌شوند.
++- BITS و Delivery Optimization (`GamingBandwidth.cs`) مخصوص ویندوز است و منتقل نمی‌شود.
++
++### ۲.۱۰ مخفی‌کردن IP — `NexusTun.Desktop/MainWindow.xaml.cs`
++
++- `:58`، `:792`، `:1834-1836`، `:2095`: دکمه‌ای که IP نمایش‌داده‌شده را قبل از اسکرین‌شات ماسک می‌کند.
++
++### ۲.۱۱ زنجیرهٔ تأمین — `scripts/fetch-assets.ps1` (ضعف)
++
++- `:18` و `:26`: Xray و sing-box از `releases/latest`.
++- `:43-44`: geo از `latest`.
++- `:49-55`: SRSها از شاخهٔ متحرک `rule-set`.
++- `:22`، `:30`، `:37`: فقط `Expand-Archive`. **هیچ pin نسخه، checksum یا امضایی بررسی نمی‌شود.** wintun نسخه دارد (`0.14.1`) ولی checksum ندارد.
++
++## ۳. ضعف‌ها و ریسک‌های NexusTun (خلاصه)
++
++| ضعف | شاهد | شدت |
++|---|---|---|
++| زنجیرهٔ تأمین بدون pin و checksum | `scripts/fetch-assets.ps1:18,26,43,49` | بالا |
++| نبود CI | `.github` وجود ندارد | متوسط |
++| Kill Switch بعد از کرش fail-open است | `TunKillSwitch.cs:40` (سشن داینامیک) | متوسط (انتخاب طراحی) |
++| Kill Switch بدون استثنای DHCP و LAN | `TunKillSwitch.cs:49-57` | متوسط (اجرانشده) |
++| Kill Switch بی‌صدا با Split و Gaming خاموش می‌شود | `NexusTunConnectionService.cs:100` | متوسط (UX) |
++| ذخیرهٔ پروفایل غیراتمیک و `catch {}` | `TunAutoPilot.cs:96-102` | کم |
++| فقط IPv4 (Kill Switch و DNS) | `TunKillSwitch.cs:29`، `SmartDnsManager.cs:42` | کم تا متوسط |
++| تغییر DNS سیستمی برای همهٔ برنامه‌ها | `SmartDnsManager.cs:46-68` | متوسط |
++| ۳۰ تست برای ۴٬۲۰۲ خط Core؛ UI و WFP واقعی تست نمی‌شوند | بخش ۱ | متوسط |
++
++## ۴. مقایسه با GeekVPN-Desktop (gap analysis اولیه)
++
++وضعیت: **بهتر** = GeekVPN معادل بهتر دارد · **دارد** = معادل دارد · **ناقص** = شکاف واقعی · **ندارد**.
++
++| مفهوم NexusTun | محل در GeekVPN | وضعیت | توضیح و شاهد |
++|---|---|---|---|
++| Kill Switch با WFP | `crates/geek-helper/src/firewall/windows.rs` | **بهتر در پوشش، ضعیف‌تر در یک نقطه** | GeekVPN: v4+v6، DHCP (`:225`)، LAN اختیاری (`:227`)، حالت strict ماندگار تا بعد از ریبوت، سه سیستم‌عامل. **ولی** فقط لایهٔ ALE را فیلتر می‌کند (`:133`)، پس جریانی که قبل از فعال شدن باز شده قطع نمی‌شود. همچنین کل ترافیک sing-box و geekcore را به هر مقصدی اجازه می‌دهد (`:218`). این برای مسیر هوشمند و Split لازم است. |
++| Kill Switch ⇒ بدون fallback به Proxy | `tunnel.rs` | **دارد** | GeekVPN اصلاً fallback خودکار از TUN به Proxy ندارد. با Kill Switch غیر strict، اگر کلاینت برود، helper آن را آزاد می‌کند (`server.rs:212`)، و strict بعد از ریبوت دوباره اعمال می‌شود (`server.rs:154`). |
++| Kill Switch و Split با هم | `singbox.rs` + `firewall/*` | **بهتر** | در GeekVPN برنامه‌های مستقیم از outbound مستقیم sing-box رد می‌شوند، که در WFP مجاز است. پس هر دو با هم کار می‌کنند. NexusTun یکی را خاموش می‌کند. |
++| ژورنال پروکسی سیستم | `tunnel.rs:719-735`، `geek-netplat/src/proxy.rs:198-222` | **ناقص (P0)** | (۱) اسنپ‌شات **بعد از** تغییر رجیستری روی دیسک نوشته می‌شود (`tunnel.rs:730`) و اتمیک نیست (`std::fs::write`). کرش در این فاصله یعنی پروکسی به پورت مرده می‌ماند و بازیابی وجود ندارد. (۲) اگر `apply` وسط کار خطا بدهد، `AutoConfigURL` حذف شده (`proxy.rs:218`) ولی اسنپ‌شاتی برنمی‌گردد، پس PAC کاربر از دست می‌رود. (۳) `AutoDetect` و `Connections\DefaultConnectionSettings` در اسنپ‌شات نیستند. اثر واقعی (۳) روی ویندوز **تأیید نشده** است. |
++| ژورنال helper (Kill Switch و PID) | `crates/geek-helper/src/state.rs:29-39` | **دارد** | tmp، fsync و rename. فقط مجوز 0600 صریح ندارد (helper با SYSTEM/root اجرا می‌شود). |
++| Resolve پیش‌ازاتصال و رد جواب مسموم | `tunnel.rs:620-659` (`tun_bypass`) | **ناقص (P0)** | با resolver سیستم resolve می‌کند و جواب‌های 10.10.34.x را رد **نمی‌کند**. منطق `is_private` در `geek-config/src/cdn.rs:164` از قبل هست و قابل استفادهٔ دوباره است. در حالت Proxy خود Xray با DNS سیستم resolve می‌کند. باید بررسی شود. |
++| SNI/Host/authority هنگام اتصال با IP | `geek-config/src/link.rs` (`parse_url` و `outbound`) | **احتمالاً دارد** | SNI به‌طور پیش‌فرض از host یا address پر می‌شود. برای «آدرس جایگزین» (IP تمیز اسکنر) اثبات کامل با تست هنوز مانده. |
++| پورت محلی آزاد | `tunnel.rs:1233-1247` (`local_ports`) | **دارد، ناقص در UX** | اگر 10808/10809 اشغال باشند، پورت آزاد انتخاب می‌شود و تنظیم عوض نمی‌شود. ولی **به کاربر چیزی گفته نمی‌شود**. TOCTOU (bind، رها کردن، bind هسته) در هر دو پروژه هست. |
++| پروفایل TUN (stack/MTU) برای هر شبکه | `geek-config/src/singbox.rs:107,111` | **ندارد** | MTU ثابت 9000 و stack ثابت `mixed`. هیچ چرخه یا حافظه‌ای نیست. هویت شبکه در `networks.rs` از قبل هست. |
++| امنیت ریدایرکت اشتراک | `geek-api/src/client.rs:305-335` | **ناقص (P1)** | سقف ۲ مگابایت هست، ولی reqwest به‌طور پیش‌فرض تا ۱۰ ریدایرکت را دنبال می‌کند، از جمله https→http و مقصد خصوصی. |
++| کیفیت اتصال (jitter و spike) | `tools.rs:37`، `Tools.tsx:220,312` | **دارد، ناقص** | jitter در صفحهٔ ابزارها هست. p95، spike و min/max نیست. |
++| نمودار زندهٔ سرعت | `Home.tsx:190` (فقط عدد) | **ندارد** | فقط عدد لحظه‌ای نمایش داده می‌شود. |
++| مخفی‌کردن IP | — | **ندارد** | — |
++| DNS: DoH، بلاک IPv6، مستقیم ایران | `geek-config/src/tuning.rs`، `geo.rs`، `rules.rs` | **دارد و بهتر** | DoH در هسته و مسیر هوشمند ایران با geo. GeekVPN DNS کارت شبکه را دست نمی‌زند، که امن‌تر است. پاک‌سازی کش سیستم (`flushdns`) نیست. ارزش آن پایین است. |
++| پیام پیشرفت و «چرا ناموفق شد» | `tunnel.rs` (`Stage`)، `diagnose.rs` | **دارد** | در PR #52 اضافه شد: تشخیص Server / Filtered / National / Offline. |
++| کشف برنامه‌ها برای Split | `Split.tsx` | **ناقص (P2)** | انتخاب دستی هست. فهرست برنامه‌های در حال اجرا و آیکون نیست. |
++| زنجیرهٔ تأمین | `scripts/*` | **بهتر، با یک شکاف** | hev pin و sha256 دارد (`fetch-hev.sh:14-19`)، sing-box با go.sum ساخته می‌شود، و release در PR #52 `SHA256SUMS` و attestation گرفت. **ولی** `scripts/geo.lock.json` → `sha256: {}` خالی است، پس geo فقط با tag pin شده و هش ندارد. |
++| CI | `.github/workflows/ci.yml` | **بهتر** | NexusTun CI ندارد. |
++
++## ۵. یافتهٔ بهداشتی مستقل: `dump.rdb` (فوری)
++
++- `dump.rdb` در ریشهٔ مخزن **track شده است** (`git ls-files dump.rdb`). `.gitignore:8` آن را نادیده می‌گیرد، ولی فایل قبل از این قاعده commit شده است (کامیت `52c3aca`).
++- `file dump.rdb` → «Redis RDB file, version 0010». `strings` نشان می‌دهد این **دادهٔ بک‌اند واقعی** است: کلیدهای `geekvpn:setting:pricing.*` و کلیدهای rate-limit با شناسهٔ دستگاه و هش IP. مقدارها را اینجا نقل نمی‌کنم.
++- **پیشنهاد:** `git rm --cached dump.rdb` (فایل روی دیسک می‌ماند). اگر ریپو عمومی است یا بوده، باید پاک کردن از تاریخچه هم بررسی شود. **این کار تصمیم مالک است** و انجامش نداده‌ام.
++
++## ۶. نقشهٔ اولویت‌بندی فاز B (پیشنهادی، منتظر تأیید)
++
++| # | مفهوم NexusTun | محل در GeekVPN | وضعیت | ارزش | ریسک | تصمیم پیشنهادی |
++|---|---|---|---|---|---|---|
++| P0-1 | پشتیبان پروکسی قبل از تغییر، اتمیک، «اولین اسنپ‌شات برنده»، بازیابی خودکار بعد از خطای میانه | `geek-netplat/src/proxy.rs`، `tunnel.rs:705-747` | ناقص | بالا | کم | **انجام شود.** کد ویندوز با `cargo check --target x86_64-pc-windows-gnu` چک می‌شود. اجرای واقعی روی ویندوز ممکن نیست. |
++| P0-2 | رد جواب DNS مسموم یا خصوصی برای دامنهٔ سرور، با دو ردهٔ resolver | `tunnel.rs:620` + منطق `cdn.rs:164` | ناقص | بالا (ایران) | کم تا متوسط | **انجام شود** با تست واحد (IDN، بدون نقطه، IP literal، جواب 10.10.34.x). |
++| P0-3 | پیام «پورت موقت این نشست» | `tunnel.rs:1233` + `TunnelState::On.note` | ناقص در UX | متوسط | کم | **انجام شود.** فقط از فیلد `note` موجود استفاده می‌کند و UI تغییر نمی‌کند. |
++| P0-4 | fallback به Proxy وقتی Kill Switch فعال است | — | دارد | — | — | فقط تست قاعده‌ای که این را قفل کند (اگر جای مناسبی باشد). |
++| P1-1 | فیلتر لایهٔ بسته برای جریان‌های از قبل باز (WFP `OUTBOUND_IPPACKET`) | `firewall/windows.rs` | ناقص | متوسط | **بالا** (قفل شدن اینترنت، بدون امکان تست روی ویندوز در اینجا) | **پیشنهاد مستند، بدون پیاده‌سازی**، مگر مالک صریحاً بخواهد و روی ویندوز تست شود. |
++| P1-2 | استثنای هسته فقط به مقصد سرور | `firewall/windows.rs:218` | تفاوت طراحی | متوسط | بالا (مسیر هوشمند و Split را می‌شکند) | **رد.** GeekVPN آگاهانه هسته را برای مسیر مستقیم آزاد گذاشته. در گزارش مستند می‌شود. |
++| P1-3 | ریدایرکت امن اشتراک | `geek-api/src/client.rs` | ناقص | متوسط | کم | **انجام شود** با تست. |
++| P1-4 | p95، spike و min/max در تست کیفیت | `tools.rs`، `Tools.tsx` | ناقص | متوسط | کم | انجام شود، فقط بک‌اند و عدد. هر تغییر نما با تأیید (قاعدهٔ «UI دست نخورد» از گفت‌وگوی قبلی). |
++| P1-5 | چرخهٔ stack/MTU در TUN برای هر شبکه | `singbox.rs`، `geek-ipc` `TunSpec`، `networks.rs` | ندارد | متوسط | متوسط (تغییر IPC؛ helper قدیمی) | پیشنهاد. پیاده‌سازی فقط با `#[serde(default)]` و تست سازگاری IPC. |
++| P1-6 | sha256 برای geo | `scripts/geo.lock.json` | ناقص | متوسط | کم | **انجام شود:** `scripts/fetch-geo.sh --update-lock` و commit هش‌ها. |
++| P2-1 | نمودار زندهٔ سرعت | `Home.tsx` | ندارد | کم تا متوسط | تغییر UI | نیاز به تأیید، چون UI تغییر می‌کند. |
++| P2-2 | مخفی‌کردن IP | `Home.tsx`، `LeakTest.tsx` | ندارد | کم | تغییر UI | نیاز به تأیید. |
++| P2-3 | کشف برنامه‌های در حال اجرا برای Split | `Split.tsx`، `system.rs` | ناقص | کم تا متوسط | تغییر UI | فقط پیشنهاد. |
++| — | DNS سیستمی کارت شبکه، BITS و Delivery Optimization، WPF/XAML، ServiceLib | — | — | — | — | **منتقل نمی‌شود** (مخصوص ویندوز، تهاجمی، یا GeekVPN بهتر دارد). |
++
++## ۷. مجوز و کپی‌نکردن
++
++- NexusTun و ServiceLib هر دو GPL-3.0 هستند و GeekVPN-Desktop GPL-3.0-only است. از نظر مجوز سازگارند.
++- با این حال تصمیم این است که **هیچ کدی کپی نشود**. کد C# و XAML در Rust/TS/Go قابل استفادهٔ مستقیم نیست. فقط مفاهیم از صفر بازنویسی می‌شوند و در هر مورد ارجاع ایده («الهام از NexusTun، فایل X») ثبت می‌شود.
++- فهرست resolverهای داخلی (`EndpointDns.cs:13`) یک «دادهٔ واقعی» است، نه کد خلاقانه. اگر استفاده شود، منبع ذکر می‌شود.
++- هیچ asset (آیکون، فونت، متن README) منتقل نمی‌شود.
++- LICENSE فعلی GeekVPN تغییر نمی‌کند.
++
++
++## ۸. فاز B — نتیجهٔ P0 (کامیت‌های محلی روی شاخهٔ `review/nexustun`، push نشده)
++
++| مورد | وضعیت | کجا | تست |
++|---|---|---|---|
++| P0-1 ژورنال پروکسی سیستم | **انجام شد** | `crates/geek-netplat/src/proxy.rs:44` (`apply_system_proxy_journaled`)، `:74` (`apply_with`)، `:93` (`ProxyJournal`)؛ استفاده در `apps/desktop/src-tauri/src/tunnel.rs` (`recover`، `point_system_proxy`، `release_system_proxy`، `fn journal` در `:767`) | ۵ تست واحد با backend ساختگی: نوشتن روی دیسک قبل از تغییر (0600، بدون tmp باقی‌مانده)، برگرداندن تغییرِ نیمه‌کاره، نگه‌داشتن ژورنال وقتی برگرداندن خطا می‌دهد، «اولین اسنپ‌شات برنده»، رد ژورنال خراب. `cargo check` برای ویندوز و مک تمیز است. **اجرای واقعی روی ویندوز یا مک انجام نشد.** |
++| P0-2 رد جواب DNS مسموم برای دامنهٔ سرور | **انجام شد** | منطق خالص: `crates/geek-config/src/endpoint.rs` (`lookup_name`، `usable`، `query`، `answers`)؛ UDP و کش: `apps/desktop/src-tauri/src/endpoint.rs`؛ اعمال در `tunnel.rs:581` (`pin`، در `connect` و `switch_best`) و `servers.rs:559` (تست سرورها). Host و authority وقتی آدرس IP جایگزین شود: `geek-config/src/link.rs:216` (`authority`) | IDN، بدون نقطه، `.local`، IP literal، 10.10.34.x و بقیهٔ بازه‌های خصوصی، تجزیهٔ پاسخ (CNAME، فشرده‌سازی، id دیگر، NXDOMAIN، بریده، حلقهٔ pointer). با resolver ساختگی روی localhost: جواب تزریقی 10.10.34.35 که قبل از جواب واقعی می‌رسد رد می‌شود؛ گروهی که فقط جواب مسموم دارد «بی‌جواب» حساب می‌شود؛ resolver سالمِ همان گروه برنده می‌شود. تست Host و authority در `geek-config/src/tests.rs`. **تست زندهٔ UDP 53 (`live_lookup`، ignored) اینجا رد شد چون این کانتینر خروجی UDP ندارد.** روی شبکهٔ واقعی اجرا شود. |
++| P0-3 پیام پورت موقت | **انجام شد** | `tunnel.rs:1260` (`ports_note`)، که در `note` وضعیت «وصل» نشان داده می‌شود (Home.tsx:385 از قبل `state.note` را نشان می‌دهد، پس UI تغییری نکرد) | دو تست، یکی با گرفتن واقعی پورت 10808. |
++| P0-4 بدون fallback به Proxy با Kill Switch | **از قبل دارد** | — | GeekVPN اصلاً fallback خودکار از TUN به Proxy ندارد. تست جدیدی اضافه نشد چون مسیری برای تست‌کردن وجود ندارد. |
++
++ریسک‌ها و چیزهایی که باز مانده:
++- P0-2 در شبکه‌ای که UDP 53 به بیرون را کامل ببندد و پاسخ‌های داخلی را هم دستکاری کند، تا ۳ ثانیه (دو گروه × ۱.۵ ثانیه) به اولین اتصال **بدون کش** اضافه می‌کند و بعد به رفتار قبلی برمی‌گردد. بعد از یک جواب منفی، تا ۲ دقیقه دوباره پرسیده نمی‌شود.
++- P0-2 فقط IPv4 (رکورد A) را می‌پرسد. سرور فقط-IPv6 مثل قبل به هسته سپرده می‌شود.
++- مسیر fallback در `tun_bypass` (resolver سیستم، وقتی P0-2 جوابی نگیرد) هنوز جواب خصوصی را فیلتر نمی‌کند. اثرش یک مسیر /32 بی‌فایده است، نه نشت.
++- ویندوز: `AutoDetect` و `DefaultConnectionSettings` هنوز در اسنپ‌شات نیستند (پیشنهاد، تأییدنشده).
++- `cargo fmt --check` روی کل مخزن، حتی روی `origin/main`، تمیز نیست. فایل‌های جدید با rustfmt چک شده‌اند. تصمیم برای fmt کل مخزن با مالک است.
++
++خروجی دستورها: `reviews/nexustun/tests/validation.txt`.
+diff --git a/reviews/nexustun/tests/validation.txt b/reviews/nexustun/tests/validation.txt
+new file mode 100644
+index 0000000..1650a1a
+--- /dev/null
++++ b/reviews/nexustun/tests/validation.txt
+@@ -0,0 +1,80 @@
++# Phase A — commands run (2026-12-27, Linux container)
++
++$ git -C nexustun log -1 --format="%H %cd"
++4e7ffaa2ef32b725553316fe084c2c3b7ca5cee8 Sat Dec 26 21:34:51 2026 +0330
++
++$ git ls-files | wc -l
++325
++
++$ per-folder .cs/.xaml line counts
++src/NexusTun.Core.Tests/         files=6    lines=591
++src/NexusTun.Core/               files=20   lines=4202
++src/NexusTun.Desktop/            files=42   lines=9221
++src/ServiceLib.UdpTest/          files=9    lines=863
++src/ServiceLib/                  files=229  lines=42559
++
++$ test attributes per file (Test|Fact|Theory)
++src/NexusTun.Core.Tests/NetworkTests.cs:17
++src/NexusTun.Core.Tests/ServerRouteClassifierTests.cs:3
++src/NexusTun.Core.Tests/GamingTests.cs:4
++src/NexusTun.Core.Tests/TunKillSwitchTests.cs:3
++src/NexusTun.Core.Tests/SplitTunnelTests.cs:3
++
++$ ls .github
++ls: cannot access '.github': No such file or directory
++
++$ which dotnet
++dotnet: not installed -> NexusTun tests NOT run (dotnet test src/NexusTun.Core.Tests)
++
++$ GeekVPN: git ls-files dump.rdb; file dump.rdb
++dump.rdb
++dump.rdb: Redis RDB file, version 0010
++
++$ GeekVPN: jq .sha256 scripts/geo.lock.json
++{}
++
++# Phase B / P0 — commands run 2026-12-27 at 5fb8c2d (Linux container)
++
++$ cargo clippy --workspace --all-targets -- -D warnings
++exit=0
++
++$ cargo check -p geek-netplat --target x86_64-pc-windows-gnu / x86_64-apple-darwin
++x86_64-pc-windows-gnu exit=0
++x86_64-apple-darwin exit=0
++
++$ cargo test --workspace
++test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
++test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
++test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
++test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
++test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
++test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
++a_vless_tunnel_carries_http_through_the_local_proxy --- FAILED
++a_bad_config_is_refused_and_a_crash_is_reported --- FAILED
++thread 'a_vless_tunnel_carries_http_through_the_local_proxy' (581) panicked at crates/geek-core/tests/tunnel.rs:88:51:
++thread 'a_bad_config_is_refused_and_a_crash_is_reported' (580) panicked at crates/geek-core/tests/tunnel.rs:156:49:
++test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
++
++$ cargo test -p geekvpn-desktop live_lookup -- --ignored   (real UDP 53)
++thread 'endpoint::tests::live_lookup' (1204) panicked at apps/desktop/src-tauri/src/endpoint.rs:189:14:
++test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 3.00s
++(fails here: this container has no UDP egress; rerun on a real network)
++
++$ pnpm -C apps/desktop check
++exit=0
++
++$ pnpm -C apps/desktop test
++ Test Files  4 passed (4)
++      Tests  36 passed (36)
++
++$ cargo fmt --all --check
++not clean, and not clean on origin/main either: 690 diff hunks now; CI does not run fmt. The two new files pass rustfmt --check:
++rustfmt --check new files: ok
++
++go: core/geekcore not changed in P0 -> go vet/test not run
++
++Correction: the 2 geek-core failures above came from an empty stub file
++standing in for the geekcore binary in this container (the test runs any
++file it finds there). After building the real one:
++$ bash scripts/build-geekcore.sh && cargo test -p geek-core
++test result: ok. 2 passed; 0 failed   (geek-core tests/tunnel.rs)
