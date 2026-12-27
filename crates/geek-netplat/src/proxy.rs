@@ -624,7 +624,7 @@ mod tests {
         std::fs::write(&path, b"{half").unwrap();
         let j = ProxyJournal::new(&path);
         assert_eq!(j.load(), None);
-        assert_eq!(j.restore().unwrap(), false);
+        assert!(!j.restore().unwrap());
         assert!(!path.exists());
     }
 
