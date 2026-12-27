@@ -295,6 +295,8 @@ export type ScanEvent =
 export interface SpeedResult {
   pingMs: number | null;
   jitterMs: number | null;
+  /** The spread behind the median ping; not shown yet. */
+  quality: { minMs: number; maxMs: number; p95Ms: number; spikes: number; lost: number; sent: number } | null;
   downloadMbps: number | null;
   uploadMbps: number | null;
   throughVpn: boolean;
