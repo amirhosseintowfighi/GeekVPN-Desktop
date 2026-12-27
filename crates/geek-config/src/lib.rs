@@ -3,6 +3,7 @@
 //! rule here is unit-tested.
 
 mod cdn;
+pub mod endpoint;
 mod geo;
 mod import;
 mod link;

@@ -4,6 +4,7 @@ mod cap;
 mod deeplink;
 mod desktop;
 mod diagnose;
+mod endpoint;
 mod history;
 mod lan;
 mod leak;

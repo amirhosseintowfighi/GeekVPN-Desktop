@@ -238,6 +238,8 @@ pub struct Tunnel {
     pub history: crate::history::History,
     /// Why the next `Off` happens; back to «دستی» once booked.
     end: std::sync::Mutex<End>,
+    /// Servers' names, looked up past poisoned answers (see endpoint.rs).
+    pub endpoints: crate::endpoint::Endpoints,
 }
 
 impl Tunnel {
@@ -258,6 +260,7 @@ impl Tunnel {
             last_failure: std::sync::Mutex::new(None),
             history: crate::history::History::load(history_file),
             end: std::sync::Mutex::new(End::Manual),
+            endpoints: crate::endpoint::Endpoints::default(),
         }
     }
 
@@ -350,10 +353,12 @@ impl Tunnel {
     ///
     /// List tests are held back while this runs, so they never compete
     /// with the connect for the network.
-    pub async fn connect(self: &Arc<Self>, app: &AppHandle, candidates: Vec<Candidate>, opts: ConnectOptions) -> Result<(), String> {
+    pub async fn connect(self: &Arc<Self>, app: &AppHandle, mut candidates: Vec<Candidate>, opts: ConnectOptions) -> Result<(), String> {
         if candidates.is_empty() {
             return Err(self.fail(app, "سروری برای اتصال نیست. اول یک سرویس یا لینک اضافه کن.".into(), false).await);
         }
+        let pool = candidates.len().min(RACE_MAX);
+        self.pin(&mut candidates[..pool]).await;
         // Switching modes: the other mode's pieces go first.
         match opts.mode {
             Mode::Proxy => self.stop_tun(false).await,
@@ -560,10 +565,22 @@ impl Tunnel {
         let core = self.core().await?;
         let tuning = self.live.lock().await.as_ref().map(|l| l.tuning.clone()).ok_or("not connected")?;
         let bind = self.test_interface().await;
-        let pool = &pool[..pool.len().min(RACE_MAX)];
+        let mut pool = pool[..pool.len().min(RACE_MAX)].to_vec();
+        self.pin(&mut pool).await;
+        let pool = &pool[..];
         let (i, _) = self.race(&core, pool, &tuning, bind.as_deref()).await?;
         self.switch(app, &pool[i].server, pool[i].over.as_deref()).await?;
         Ok(pool[i].server.clone())
+    }
+
+    /// Candidates without a clean IP of their own dial their name's public
+    /// address (looked up past poisoned answers); SNI and Host keep the
+    /// name. A name with no usable answer is left to the core.
+    pub async fn pin(&self, candidates: &mut [Candidate]) {
+        let pinned = self.endpoints.pin(candidates.iter().filter(|c| c.over.is_none()).map(|c| c.server.address.as_str())).await;
+        for c in candidates.iter_mut().filter(|c| c.over.is_none()) {
+            c.over = pinned.get(&c.server.address).cloned();
+        }
     }
 
     /// The running connection's local HTTP proxy, for downloads that should

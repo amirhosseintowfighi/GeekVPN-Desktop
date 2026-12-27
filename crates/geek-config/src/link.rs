@@ -205,16 +205,34 @@ impl Server {
             "tag": tag,
             "protocol": protocol,
             "settings": settings,
-            "streamSettings": self.stream_settings(),
+            "streamSettings": self.stream_settings(address_override.is_some_and(|a| a != self.address)),
         })
     }
 
-    fn stream_settings(&self) -> Value {
+    /// The name the server expects in Host (and gRPC's authority): the
+    /// link's host, else its SNI, else its own address when that is a name.
+    /// With the address swapped for an IP, the core would otherwise send
+    /// the IP, which a CDN or a virtual host refuses.
+    fn authority(&self) -> String {
+        [&self.host, &self.sni, &self.address]
+            .into_iter()
+            .find(|v| !v.is_empty())
+            .filter(|v| v.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// `overridden`: the outbound dials another address than the link's.
+    fn stream_settings(&self, overridden: bool) -> Value {
         let p = &self.params;
         let mut s = serde_json::Map::new();
         s.insert("network".into(), Value::from(self.network.as_str()));
         s.insert("security".into(), Value::from(self.security.as_str()));
-        let host = if self.host.is_empty() { self.sni.clone() } else { self.host.clone() };
+        let host = match (self.host.is_empty(), self.sni.is_empty()) {
+            (false, _) => self.host.clone(),
+            (true, false) => self.sni.clone(),
+            (true, true) => self.authority(),
+        };
         match self.network.as_str() {
             "ws" => {
                 s.insert("wsSettings".into(), serde_json::json!({ "path": or_slash(&self.path), "host": host }));
@@ -232,7 +250,14 @@ impl Server {
             "grpc" => {
                 s.insert(
                     "grpcSettings".into(),
-                    serde_json::json!({ "serviceName": p.service_name, "multiMode": p.mode == "multi" }),
+                    {
+                        let mut g = serde_json::json!({ "serviceName": p.service_name, "multiMode": p.mode == "multi" });
+                        let authority = self.authority();
+                        if overridden && !authority.is_empty() {
+                            g["authority"] = Value::from(authority);
+                        }
+                        g
+                    },
                 );
             }
             "tcp" if p.header_type == "http" => {

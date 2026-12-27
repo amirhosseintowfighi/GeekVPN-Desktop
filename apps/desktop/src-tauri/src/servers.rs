@@ -554,7 +554,10 @@ pub async fn servers_test(app: AppHandle, state: State<'_, ServersState>) -> Res
     // Round 0: every server on its own address.
     let bind = state.tunnel.test_interface().await;
     let tested = |s: &Server, ip: Option<&str>| crate::tunnel::probe_config(s, ip, &tuning, bind.as_deref());
-    let mut items: Vec<_> = views.iter().map(|v| json!({ "id": v.server.id, "config": tested(&v.server, None) })).collect();
+    // Names are looked up past poisoned answers first, as connect does, so
+    // the test dials what a connection would.
+    let pinned = state.tunnel.endpoints.pin(views.iter().map(|v| v.server.address.as_str())).await;
+    let mut items: Vec<_> = views.iter().map(|v| json!({ "id": v.server.id, "config": tested(&v.server, pinned.get(&v.server.address).map(String::as_str)) })).collect();
     for ip in &ips {
         for v in &scannable {
             items.push(json!({ "id": format!("{}@{ip}", v.server.id), "config": tested(&v.server, Some(ip)) }));
