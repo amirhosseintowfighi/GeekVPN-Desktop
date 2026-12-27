@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 mod proxy;
 
-pub use proxy::{apply_system_proxy, restore_system_proxy, Snapshot};
+pub use proxy::{apply_system_proxy, apply_system_proxy_journaled, restore_system_proxy, ProxyJournal, Snapshot};
 
 /// Where the system proxy should point.
 #[derive(Debug, Clone, Serialize, Deserialize)]

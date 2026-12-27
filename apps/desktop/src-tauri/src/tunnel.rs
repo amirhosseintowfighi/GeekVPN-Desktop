@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use geek_config::{client_config, LanShare, iran_rules, tun_upstream_config, AppRouting, CustomRule, LocalPorts, Route, RuleLists, Server, TunSpec, Tuning, Upstream};
 use geek_core::{CoreError, CoreProcess};
 use geek_ipc::{ErrorCode, Event, Hello, HelperClient, IpcError, KillSwitch, Request, TunInfo, PROTOCOL};
-use geek_netplat::{apply_system_proxy, restore_system_proxy, ProxySpec, Snapshot};
+use geek_netplat::{apply_system_proxy_journaled, restore_system_proxy, ProxyJournal, ProxySpec, Snapshot};
 use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
@@ -264,11 +264,13 @@ impl Tunnel {
     /// At start-up: if the last run died with the system proxy set, put the
     /// user's own settings back.
     pub fn recover(&self) {
-        if let Ok(bytes) = std::fs::read(&self.snapshot_file) {
-            if let Ok(snap) = serde_json::from_slice::<Snapshot>(&bytes) {
-                let _ = restore_system_proxy(&snap);
-            }
-            let _ = std::fs::remove_file(&self.snapshot_file);
+        // The journal stays until the restore works: a failure now is tried
+        // again at the next start instead of leaving the proxy pointed at a
+        // port nothing listens on.
+        match self.journal().restore() {
+            Ok(true) => eprintln!("geekvpn: put back the system proxy an earlier run left changed"),
+            Ok(false) => {}
+            Err(e) => eprintln!("geekvpn: restoring the system proxy an earlier run left failed: {e}"),
         }
     }
 
@@ -710,13 +712,17 @@ impl Tunnel {
         };
         let spec = ProxySpec { http_port: port("http"), socks_port: port("socks") };
         let mut slot = self.proxy.lock().await;
-        // Reconnecting: the saved snapshot is still the user's, keep it.
+        let journal = self.journal();
+        // Reconnecting: put the user's settings back first. If that fails the
+        // journal keeps them, and the apply below keeps the journal.
         if let Some(prev) = slot.as_ref() {
-            if let Err(e) = restore_system_proxy(prev) {
-                eprintln!("geekvpn: restore_system_proxy (reconnect) failed: {e}");
+            match restore_system_proxy(prev) {
+                Ok(()) => journal.clear(),
+                Err(e) => eprintln!("geekvpn: restore_system_proxy (reconnect) failed: {e}"),
             }
         }
-        let snap = match apply_system_proxy(&spec) {
+        // The user's settings are on disk before anything changes.
+        let snap = match apply_system_proxy_journaled(&spec, &journal) {
             Ok(s) => s,
             Err(geek_netplat::NetError::Unsupported) => {
                 return Ok(Some(format!(
@@ -726,25 +732,21 @@ impl Tunnel {
             }
             Err(e) => return Err(e.user_message()),
         };
-        if let Ok(bytes) = serde_json::to_vec(&snap) {
-            let _ = std::fs::write(&self.snapshot_file, bytes);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&self.snapshot_file, std::fs::Permissions::from_mode(0o600));
-            }
-        }
         *slot = Some(snap);
         Ok(None)
     }
 
     async fn release_system_proxy(&self) {
-        if let Some(snap) = self.proxy.lock().await.take() {
-            if let Err(e) = restore_system_proxy(&snap) {
-                eprintln!("geekvpn: restore_system_proxy failed: {e}");
-            }
+        let Some(snap) = self.proxy.lock().await.take() else { return };
+        match restore_system_proxy(&snap) {
+            Ok(()) => self.journal().clear(),
+            // Kept on disk: the next start tries again.
+            Err(e) => eprintln!("geekvpn: restore_system_proxy failed: {e}"),
         }
-        let _ = std::fs::remove_file(&self.snapshot_file);
+    }
+
+    fn journal(&self) -> ProxyJournal {
+        ProxyJournal::new(&self.snapshot_file)
     }
 
     /// Stops the TUN and releases the kill switch. With `leave_strict`, a
