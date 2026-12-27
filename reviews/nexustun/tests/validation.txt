@@ -92,3 +92,11 @@ $ scripts/fetch-geo.sh                                             3x sha256 ok,
     altered hash in the lock: refused, exit=1; no hash: refused, exit=1; no file installed
     --update-lock into a scratch lock, then a fetch with it: exit=0
 Not run: the speed test against Cloudflare; anything on real Windows or macOS.
+
+# Phase B / P2 (Linux container, 2026-12-27)
+$ pnpm -C apps/desktop check                                       exit=0
+$ pnpm -C apps/desktop test                                        41 passed
+$ cargo clippy -p geekvpn-desktop --all-targets -- -D warnings     clean
+$ cargo test -p geekvpn-desktop                                    48 passed (1 ignored: live_lookup)
+Home and the leak test were opened in Chromium with made-up data at 1280x800 and 1100x700.
+Not run: the real app on Windows or macOS.

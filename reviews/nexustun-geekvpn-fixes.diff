@@ -272,6 +272,99 @@ index 1baeef2..1b6c597 100644
      for ip in &ips {
          for v in &scannable {
              items.push(json!({ "id": format!("{}@{ip}", v.server.id), "config": tested(&v.server, Some(ip)) }));
+diff --git a/apps/desktop/src-tauri/src/system.rs b/apps/desktop/src-tauri/src/system.rs
+index 426bb40..9abd593 100644
+--- a/apps/desktop/src-tauri/src/system.rs
++++ b/apps/desktop/src-tauri/src/system.rs
+@@ -290,13 +290,36 @@ pub async fn connections_close(state: State<'_, ServersState>, id: Option<String
+ 
+ // -- Programs, for «تونل برنامه‌ای» ---------------------------------------------------
+ 
+-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
++#[derive(Debug, Serialize, PartialEq, Eq)]
+ #[serde(rename_all = "camelCase")]
+ pub struct ProgramView {
+     name: String,
+     path: String,
+ }
+ 
++/// Whether an executable belongs to the operating system rather than being
++/// something the customer runs. A guess from where it lives, used only for
++/// the order of the list.
++fn is_system_path(path: &str) -> bool {
++    let p = path.replace('\\', "/").to_lowercase();
++    // macOS keeps its own apps (Safari, Mail) under /System too.
++    if p.contains("/applications/") {
++        return false;
++    }
++    let windows = p.as_bytes().get(1) == Some(&b':') && p[2..].starts_with("/windows/");
++    windows
++        || ["/system/", "/library/apple/", "/sbin/", "/usr/sbin/", "/usr/libexec/", "/usr/lib/systemd/", "/lib/systemd/"]
++            .iter()
++            .any(|d| p.starts_with(d))
++}
++
++/// One entry per executable, by name, the system's own after the rest.
++fn in_order(mut list: Vec<ProgramView>) -> Vec<ProgramView> {
++    list.sort_by_cached_key(|p| (is_system_path(&p.path), p.name.to_lowercase(), p.path.clone()));
++    list.dedup();
++    list
++}
++
+ /// Running programs with an executable on disk, one entry per executable.
+ #[tauri::command]
+ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
+@@ -305,7 +328,7 @@ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
+         let mut sys = System::new();
+         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_exe(UpdateKind::Always));
+         let own = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+-        let mut out: Vec<ProgramView> = sys
++        let out: Vec<ProgramView> = sys
+             .processes()
+             .values()
+             .filter_map(|p| p.exe().map(|e| e.to_path_buf()))
+@@ -316,9 +339,7 @@ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
+             })
+             .filter(|p| !p.name.is_empty())
+             .collect();
+-        out.sort();
+-        out.dedup();
+-        out
++        in_order(out)
+     })
+     .await
+     .map_err(|e| e.to_string())
+@@ -326,6 +347,30 @@ pub async fn programs_running() -> Result<Vec<ProgramView>, String> {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn the_customers_programs_come_before_the_systems() {
++        let list = [
++            r"C:\Windows\System32\svchost.exe",
++            r"C:\Program Files\Telegram\Telegram.exe",
++            r"c:\windows\explorer.exe",
++            r"C:\Program Files\app\brave.exe",
++            r"C:\Windows\System32\svchost.exe",
++        ]
++        .map(|p| super::ProgramView { name: p.rsplit('\\').next().unwrap().trim_end_matches(".exe").into(), path: p.into() });
++        let names: Vec<String> = super::in_order(list.into()).into_iter().map(|p| p.name).collect();
++        assert_eq!(names, ["brave", "Telegram", "explorer", "svchost"]);
++    }
++
++    #[test]
++    fn system_programs_by_where_they_live() {
++        for p in ["/usr/lib/systemd/systemd-journald", "/usr/libexec/trustd", "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", r"D:\Windows\regedit.exe"] {
++            assert!(super::is_system_path(p), "{p}");
++        }
++        for p in ["/usr/lib/firefox/firefox", "/usr/bin/curl", "/Applications/Telegram.app/Contents/MacOS/Telegram", "/System/Applications/Mail.app/Contents/MacOS/Mail", r"C:\Windows Apps\x.exe", "é:x", ""] {
++            assert!(!super::is_system_path(p), "{p}");
++        }
++    }
++
+     #[test]
+     fn clash_connection_fields() {
+         let c: super::ClashConn = serde_json::from_value(serde_json::json!({
 diff --git a/apps/desktop/src-tauri/src/tools.rs b/apps/desktop/src-tauri/src/tools.rs
 index 043c1cc..ed6162c 100644
 --- a/apps/desktop/src-tauri/src/tools.rs
@@ -643,6 +736,125 @@ index 6fa75e3..7383154 100644
 +        drop(held);
 +    }
 +}
+diff --git a/apps/desktop/src/design-system/icon-paths.ts b/apps/desktop/src/design-system/icon-paths.ts
+index 344223d..b00de10 100644
+--- a/apps/desktop/src/design-system/icon-paths.ts
++++ b/apps/desktop/src/design-system/icon-paths.ts
+@@ -10,6 +10,7 @@ export const ICON_PATHS = {
+   tool: '<path d="M14.5 6.5a4 4 0 0 0-5.3 5.3L4 17l3 3 5.2-5.2a4 4 0 0 0 5.3-5.3l-2.5 2.5-2.5-.5-.5-2.5z"/>',
+   chat: '<path d="M4 5h16v11H9l-5 4z"/><path d="M8 9.5h8M8 12.5h5"/>',
+   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9 7 7M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>',
++  eyeOff: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path d="M4 20 20 4"/>',
+   pin: '<path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v7"/>',
+   min: '<path d="M5 12h14"/>',
+   restore: '<rect x="8" y="4" width="12" height="12" rx="2"/><path d="M16 16v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2"/>',
+diff --git a/apps/desktop/src/lib/lib.test.ts b/apps/desktop/src/lib/lib.test.ts
+index 2e1702f..f35cf3b 100644
+--- a/apps/desktop/src/lib/lib.test.ts
++++ b/apps/desktop/src/lib/lib.test.ts
+@@ -1,6 +1,8 @@
+ import { describe, expect, it } from "vitest";
+ import { faDigits } from "./fa";
+ import { ago, bytes, countryCode, daysLeft, elapsed, plainName, speed } from "./format";
++import { maskIp } from "./privacy";
++import { sparkPath } from "./spark";
+ import { NAV, shortcutAction, shortcutTarget } from "./nav";
+ 
+ const key = (code: string, mods: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {}) => ({
+@@ -273,3 +275,24 @@ describe("connection history", () => {
+     expect(historySummary([e(0, 1000), e(5000, 8000)])).toEqual({ count: 2, ms: 4000, bytes: 6 });
+   });
+ });
++
++describe("sparkPath", () => {
++  it("puts the newest sample at the right edge and the peak at the top", () => {
++    expect(sparkPath([0, 100], 3, 100, 40, 10)?.line).toBe("M50 40L100 0");
++    expect(sparkPath([0, 100], 3, 100, 40, 10)?.area).toBe("M50 40L100 0L100 40L50 40Z");
++  });
++  it("keeps idle traffic flat and old samples out", () => {
++    expect(sparkPath([5, 5], 2, 100, 40, 1000)?.line).toBe("M0 39.8L100 39.8");
++    expect(sparkPath([9999, 0, 10], 2, 100, 40, 10)?.line).toBe("M0 40L100 0");
++  });
++  it("draws nothing from a single sample", () => {
++    expect(sparkPath([1], 60, 100, 40, 1)).toBeNull();
++  });
++});
++
++describe("maskIp", () => {
++  it("leaves no digit of the address", () => {
++    expect(maskIp("203.0.113.7")).toBe("•••.•••.•••.•••");
++    expect(maskIp("2001:db8::1")).not.toMatch(/[0-9a-f]/);
++  });
++});
+diff --git a/apps/desktop/src/lib/privacy.test.tsx b/apps/desktop/src/lib/privacy.test.tsx
+new file mode 100644
+index 0000000..5027551
+--- /dev/null
++++ b/apps/desktop/src/lib/privacy.test.tsx
+@@ -0,0 +1,15 @@
++import { act, renderHook } from "@testing-library/react";
++import { expect, it } from "vitest";
++import { useHideIp } from "./privacy";
++
++it("hides on every page at once and remembers it", () => {
++  localStorage.clear();
++  const home = renderHook(() => useHideIp());
++  const leak = renderHook(() => useHideIp());
++  expect(home.result.current[0]).toBe(false);
++  act(() => home.result.current[1](true));
++  expect(leak.result.current[0]).toBe(true);
++  expect(renderHook(() => useHideIp()).result.current[0]).toBe(true);
++  act(() => leak.result.current[1](false));
++  expect(home.result.current[0]).toBe(false);
++});
+diff --git a/apps/desktop/src/lib/privacy.ts b/apps/desktop/src/lib/privacy.ts
+new file mode 100644
+index 0000000..5721f43
+--- /dev/null
++++ b/apps/desktop/src/lib/privacy.ts
+@@ -0,0 +1,42 @@
++import { useSyncExternalStore } from "react";
++
++/** «مخفی کردن IP»: before a screenshot or a shared screen. Kept on this computer only. */
++const KEY = "geekvpn.hideIp";
++const listeners = new Set<() => void>();
++
++function read(): boolean {
++  try {
++    return localStorage.getItem(KEY) === "1";
++  } catch {
++    return false;
++  }
++}
++
++function subscribe(f: () => void): () => void {
++  listeners.add(f);
++  // Another window (the tray panel) changed it.
++  window.addEventListener("storage", f);
++  return () => {
++    listeners.delete(f);
++    window.removeEventListener("storage", f);
++  };
++}
++
++function setHidden(on: boolean): void {
++  try {
++    if (on) localStorage.setItem(KEY, "1");
++    else localStorage.removeItem(KEY);
++  } catch {
++    return;
++  }
++  listeners.forEach((f) => f());
++}
++
++export function useHideIp(): [boolean, (on: boolean) => void] {
++  return [useSyncExternalStore(subscribe, read), setHidden];
++}
++
++/** Nothing of the address is left, only which kind it was. */
++export function maskIp(ip: string): string {
++  return ip.includes(":") ? "••••:••••:••••" : "•••.•••.•••.•••";
++}
 diff --git a/apps/desktop/src/lib/servers.ts b/apps/desktop/src/lib/servers.ts
 index a42b239..05676f3 100644
 --- a/apps/desktop/src/lib/servers.ts
@@ -656,6 +868,170 @@ index a42b239..05676f3 100644
    downloadMbps: number | null;
    uploadMbps: number | null;
    throughVpn: boolean;
+diff --git a/apps/desktop/src/lib/spark.ts b/apps/desktop/src/lib/spark.ts
+new file mode 100644
+index 0000000..22484f9
+--- /dev/null
++++ b/apps/desktop/src/lib/spark.ts
+@@ -0,0 +1,15 @@
++/**
++ * The outline of a speed history as SVG paths in a `w`×`h` box: the newest
++ * sample at the right edge, `slots` samples across, so a short history grows
++ * in from the right. The scale is the history's own peak, but never below
++ * `floor`: a few idle bytes must not look like a busy line.
++ */
++export function sparkPath(values: number[], slots: number, w: number, h: number, floor: number): { line: string; area: string } | null {
++  const v = values.slice(-slots);
++  if (v.length < 2 || slots < 2) return null;
++  const top = Math.max(floor, ...v);
++  const x = (i: number) => +((w * (slots - v.length + i)) / (slots - 1)).toFixed(1);
++  const y = (n: number) => +(h - (Math.max(0, n) / top) * h).toFixed(1);
++  const line = v.map((n, i) => `${i ? "L" : "M"}${x(i)} ${y(n)}`).join("");
++  return { line, area: `${line}L${w} ${h}L${x(0)} ${h}Z` };
++}
+diff --git a/apps/desktop/src/pages/Home.tsx b/apps/desktop/src/pages/Home.tsx
+index e360312..4f92387 100644
+--- a/apps/desktop/src/pages/Home.tsx
++++ b/apps/desktop/src/pages/Home.tsx
+@@ -7,7 +7,9 @@ import { useAuth } from "../lib/AuthContext";
+ import { faDigits } from "../lib/fa";
+ import { countryFa, daysLeft, elapsed, flagFor, flagOf, plainName, speed } from "../lib/format";
+ import { exitIp, system, type ExitIp } from "../lib/servers";
+-import { useTunnel } from "../lib/TunnelContext";
++import { maskIp, useHideIp } from "../lib/privacy";
++import { sparkPath } from "../lib/spark";
++import { HISTORY, useTunnel } from "../lib/TunnelContext";
+ import { ServerMark, ServerPanel } from "./ServerList";
+ import { countdown, timer, useAutoOff } from "../lib/timer";
+ 
+@@ -29,10 +31,26 @@ function greeting(hour: number): { fa: string; en: string } {
+   return { fa: "شب بخیر", en: "Good evening" };
+ }
+ 
+-/** One figure of the Down / Up / Ping strip. */
+-function Figure({ label, value, unit }: { label: string; value: string; unit?: string }) {
++/** Below this peak (bytes/s) the graph keeps its scale, so idle traffic stays flat. */
++const SPARK_FLOOR = 64 * 1024;
++
++/** The last minute of a speed, drawn behind its figure. */
++function Spark({ values }: { values: number[] }) {
++  const p = sparkPath(values, HISTORY, 100, 40, SPARK_FLOOR);
++  if (!p) return null;
++  return (
++    <svg aria-hidden="true" viewBox="0 -1 100 42" preserveAspectRatio="none" className="pointer-events-none absolute inset-x-0 bottom-0 -z-10 h-[70%] w-full">
++      <path d={p.area} fill="#FFFFFF" fillOpacity="0.06" />
++      <path d={p.line} fill="none" stroke="#FFFFFF" strokeOpacity="0.16" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
++    </svg>
++  );
++}
++
++/** One figure of the Down / Up / Ping strip, with its last minute if it has one. */
++function Figure({ label, value, unit, trend }: { label: string; value: string; unit?: string; trend?: number[] }) {
+   return (
+-    <div className="flex min-w-0 flex-1 flex-col gap-0.5 py-2.5">
++    <div className="relative isolate flex min-w-0 flex-1 flex-col gap-0.5 py-2.5">
++      {trend && <Spark values={trend} />}
+       <span className="micro text-[9px] tracking-[0.2em]">{label}</span>
+       <span dir="ltr" className="whitespace-nowrap text-right font-num text-xl font-medium">
+         {value}
+@@ -174,7 +192,8 @@ function AutoOff({ now }: { now: number }) {
+ 
+ export function Home() {
+   const { view: auth, showSignIn } = useAuth();
+-  const { view, state, stats, busy, toggle, disconnect } = useTunnel();
++  const { view, state, stats, history, busy, toggle, disconnect } = useTunnel();
++  const [hideIp, setHideIp] = useHideIp();
+   const on = state.status === "on";
+   const connecting = state.status === "connecting";
+   const failed = state.status === "failed";
+@@ -308,9 +327,9 @@ export function Home() {
+                 <div className="flex flex-col">
+                   <Hair />
+                   <div className="flex gap-3.5">
+-                    <Figure label="Down" value={on ? down.value : "—"} unit={on ? down.unit : undefined} />
++                    <Figure label="Down" value={on ? down.value : "—"} unit={on ? down.unit : undefined} trend={on ? history.map((h) => h.downBps) : undefined} />
+                     <Hair vertical />
+-                    <Figure label="Up" value={on ? up.value : "—"} unit={on ? up.unit : undefined} />
++                    <Figure label="Up" value={on ? up.value : "—"} unit={on ? up.unit : undefined} trend={on ? history.map((h) => h.upBps) : undefined} />
+                     <Hair vertical />
+                     <Figure label="Ping" value={on ? String(state.delayMs) : "—"} unit={on ? "ms" : undefined} />
+                   </div>
+@@ -353,8 +372,19 @@ export function Home() {
+                       title={live.exit?.country ? `IP خروجی · ${countryFa(live.exit.country)}` : "IP خروجی"}
+                       end={
+                         live.exit ? (
+-                          <span dir="ltr" className="font-num select-text">
+-                            {live.exit.ip}
++                          <span className="flex items-center gap-2">
++                            <button
++                              type="button"
++                              aria-label={hideIp ? "نمایش IP" : "مخفی کردن IP"}
++                              title={hideIp ? "نمایش IP" : "مخفی کردن IP"}
++                              className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-white/15"
++                              onClick={() => setHideIp(!hideIp)}
++                            >
++                              <Icon name={hideIp ? "eye" : "eyeOff"} size={16} />
++                            </button>
++                            <span dir="ltr" className="font-num select-text">
++                              {hideIp ? maskIp(live.exit.ip) : live.exit.ip}
++                            </span>
+                           </span>
+                         ) : live.failed ? (
+                           "پیدا نشد"
+diff --git a/apps/desktop/src/pages/LeakTest.tsx b/apps/desktop/src/pages/LeakTest.tsx
+index bec5fcb..08e4a98 100644
+--- a/apps/desktop/src/pages/LeakTest.tsx
++++ b/apps/desktop/src/pages/LeakTest.tsx
+@@ -1,9 +1,10 @@
+ import { useState } from "react";
+-import { Button } from "../design-system/controls";
++import { Button, IconButton } from "../design-system/controls";
+ import { CardTitle } from "../design-system/layout";
+ import { errorText } from "../lib/auth";
+ import { countryFa, flagFor } from "../lib/format";
+ import { leakTest, type LeakReport, type Verdict } from "../lib/leak";
++import { maskIp, useHideIp } from "../lib/privacy";
+ import { useTunnel } from "../lib/TunnelContext";
+ 
+ const TITLE = { ip: "IP", ipv6: "IPv6", dns: "DNS" } as const;
+@@ -14,11 +15,12 @@ const MARK: Record<Verdict, { text: string; tone: string }> = {
+ };
+ 
+ function Place({ ip, country }: { ip: string; country: string }) {
++  const [hidden] = useHideIp();
+   return (
+     <span className="flex items-center gap-2">
+       <span aria-hidden="true">{flagFor(country)}</span>
+       <span dir="ltr" className="font-num text-sm font-bold select-text">
+-        {ip}
++        {hidden ? maskIp(ip) : ip}
+       </span>
+       {country && <span className="text-[11px] text-ink-2">{countryFa(country)}</span>}
+     </span>
+@@ -31,6 +33,7 @@ export function LeakTest() {
+   const [report, setReport] = useState<LeakReport | null>(null);
+   const [error, setError] = useState<string | null>(null);
+   const [busy, setBusy] = useState(false);
++  const [hidden, setHidden] = useHideIp();
+   const on = state.status === "on";
+ 
+   const run = async () => {
+@@ -51,9 +54,12 @@ export function LeakTest() {
+         title="تست نشت IP و DNS"
+         subtitle="آیا همه‌چیز واقعاً از VPN می‌رود؟"
+         actions={
+-          <Button kind="white" icon="radar" height={40} disabled={!on || busy} onClick={() => void run()}>
+-            {busy ? "در حال تست… (تا ۲۰ ثانیه)" : "شروع تست"}
+-          </Button>
++          <span className="flex items-center gap-2">
++            <IconButton icon={hidden ? "eye" : "eyeOff"} label={hidden ? "نمایش IPها" : "مخفی کردن IPها"} size={40} onClick={() => setHidden(!hidden)} />
++            <Button kind="white" icon="radar" height={40} disabled={!on || busy} onClick={() => void run()}>
++              {busy ? "در حال تست… (تا ۲۰ ثانیه)" : "شروع تست"}
++            </Button>
++          </span>
+         }
+       />
+       {!on && <span className="text-[13px] text-ink-2">اول وصل شو؛ تست روی اتصال روشن انجام می‌شود.</span>}
 diff --git a/apps/desktop/src/pages/Tools.tsx b/apps/desktop/src/pages/Tools.tsx
 index 52400ad..50db942 100644
 --- a/apps/desktop/src/pages/Tools.tsx
