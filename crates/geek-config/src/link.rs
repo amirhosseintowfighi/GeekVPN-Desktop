@@ -1,4 +1,5 @@
-//! Share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `wireguard://`)
+//! Share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `wireguard://`,
+//! `hysteria2://`)
 //! to a `Server`, and WireGuard `.conf` files to a `wireguard://` link.
 //!
 //! The field names follow the de-facto standard v2rayN and v2rayNG write and
@@ -22,6 +23,7 @@ pub enum Protocol {
     Trojan,
     Shadowsocks,
     WireGuard,
+    Hysteria2,
 }
 
 /// One server, parsed from a share link. The link itself is kept: it is what
@@ -64,7 +66,17 @@ struct Params {
     service_name: String,
     header_type: String,
     mode: String,
+    /// Read for completeness only: Xray 26 refuses `allowInsecure` outright,
+    /// so it is never written. Links pin the certificate instead (`pcs`,
+    /// `vcn`), which is passed on.
     allow_insecure: bool,
+    /// `pinnedPeerCertSha256`, `verifyPeerCertByName`, `echConfigList`.
+    pcs: String,
+    vcn: String,
+    ech: String,
+    /// Hysteria2's UDP obfuscation (`salamander`) and its password.
+    obfs: String,
+    obfs_password: String,
     /// WireGuard: the interface's addresses, MTU, keepalive, pre-shared key
     /// and reserved bytes (the private key is `id`, the peer's key `public_key`).
     wg_address: Vec<String>,
@@ -93,6 +105,7 @@ impl Server {
             "vmess" => parse_vmess(link)?,
             "ss" => parse_ss(link)?,
             "wireguard" | "wg" => parse_wireguard(link)?,
+            "hysteria2" | "hy2" => parse_hysteria2(link)?,
             _ => return Err(LinkError::Unsupported),
         };
         if server.address.is_empty() || server.port == 0 {
@@ -142,6 +155,27 @@ impl Server {
             }
             return serde_json::json!({ "tag": tag, "protocol": "wireguard", "settings": settings });
         }
+        if self.protocol == Protocol::Hysteria2 {
+            // Xray runs Hysteria2 as its "hysteria" protocol, version 2, on
+            // its own QUIC transport; salamander is a UDP mask on top.
+            let mut tls = serde_json::json!({ "serverName": self.sni, "alpn": if p.alpn.is_empty() { vec!["h3".to_string()] } else { p.alpn.clone() } });
+            self.pin(&mut tls);
+            let mut stream = serde_json::json!({
+                "network": "hysteria",
+                "security": "tls",
+                "tlsSettings": tls,
+                "hysteriaSettings": { "version": 2, "auth": p.id },
+            });
+            if p.obfs == "salamander" && !p.obfs_password.is_empty() {
+                stream["finalmask"] = serde_json::json!({ "udp": [{ "type": "salamander", "settings": { "password": p.obfs_password } }] });
+            }
+            return serde_json::json!({
+                "tag": tag,
+                "protocol": "hysteria",
+                "settings": { "version": 2, "address": address, "port": self.port },
+                "streamSettings": stream,
+            });
+        }
         let settings = match self.protocol {
             Protocol::Vless => serde_json::json!({ "vnext": [{
                 "address": address, "port": self.port,
@@ -157,7 +191,7 @@ impl Server {
             Protocol::Shadowsocks => serde_json::json!({ "servers": [{
                 "address": address, "port": self.port, "method": p.cipher, "password": p.id
             }]}),
-            Protocol::WireGuard => unreachable!("handled above"),
+            Protocol::WireGuard | Protocol::Hysteria2 => unreachable!("handled above"),
         };
         let protocol = match self.protocol {
             Protocol::Shadowsocks => "shadowsocks",
@@ -165,6 +199,7 @@ impl Server {
             Protocol::Vmess => "vmess",
             Protocol::Trojan => "trojan",
             Protocol::WireGuard => "wireguard",
+            Protocol::Hysteria2 => "hysteria",
         };
         serde_json::json!({
             "tag": tag,
@@ -213,7 +248,8 @@ impl Server {
         }
         match self.security.as_str() {
             "tls" => {
-                let mut t = serde_json::json!({ "serverName": self.sni, "allowInsecure": p.allow_insecure });
+                let mut t = serde_json::json!({ "serverName": self.sni });
+                self.pin(&mut t);
                 if !p.fingerprint.is_empty() {
                     t["fingerprint"] = Value::from(p.fingerprint.as_str());
                 }
@@ -238,6 +274,23 @@ impl Server {
         }
         Value::Object(s)
     }
+}
+
+impl Server {
+    /// The link's certificate pin and ECH config, onto `tlsSettings`.
+    fn pin(&self, tls: &mut Value) {
+        let p = &self.params;
+        for (v, key) in [(&p.pcs, "pinnedPeerCertSha256"), (&p.vcn, "verifyPeerCertByName"), (&p.ech, "echConfigList")] {
+            if !v.is_empty() {
+                tls[key] = Value::from(v.as_str());
+            }
+        }
+    }
+}
+
+/// A certificate hash as Xray takes it: hex, comma separated, no colons.
+fn cert_hashes(v: &str) -> String {
+    split_list(v).iter().map(|h| h.replace(':', "").to_ascii_lowercase()).filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).collect::<Vec<_>>().join(",")
 }
 
 fn or_slash(path: &str) -> &str {
@@ -314,6 +367,9 @@ fn parse_url(link: &str, protocol: Protocol) -> Result<Server, LinkError> {
             header_type: get("headerType"),
             mode: get("mode"),
             allow_insecure: matches!(get("allowInsecure").as_str(), "1" | "true"),
+            pcs: cert_hashes(&get("pcs")),
+            vcn: get("vcn"),
+            ech: get("ech"),
             ..Params::default()
         },
     })
@@ -408,6 +464,66 @@ fn parse_ss(link: &str) -> Result<Server, LinkError> {
         path: String::new(),
         link: link.to_string(),
         params: Params { id: password.to_string(), cipher: cipher.to_string(), ..Params::default() },
+    })
+}
+
+/// `hysteria2://<auth>@host:port/?sni=…&obfs=salamander&obfs-password=…#name`
+/// (also `hy2://`), the form the Hysteria project and panels share. A port
+/// range (`443,20000-30000`, port hopping) connects on its first port.
+fn parse_hysteria2(link: &str) -> Result<Server, LinkError> {
+    let rest = link.split_once("://").map(|(_, r)| r).unwrap_or_default();
+    // Port hopping lists ports Url cannot parse: keep the first.
+    let fixed = {
+        let (head, tail) = match rest.find(['/', '?', '#']) {
+            Some(i) => rest.split_at(i),
+            None => (rest, ""),
+        };
+        let head = match head.rsplit_once(':') {
+            Some((h, ports)) if !ports.is_empty() && ports.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-') => {
+                let first = ports.split([',', '-']).next().unwrap_or(ports);
+                format!("{h}:{first}")
+            }
+            _ => head.to_string(),
+        };
+        format!("hysteria2://{head}{tail}")
+    };
+    let url = Url::parse(&fixed).map_err(|_| LinkError::Malformed("not a URL"))?;
+    let q: HashMap<String, String> = url.query_pairs().map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned())).collect();
+    let get = |keys: &[&str]| keys.iter().find_map(|k| q.get(*k).cloned()).unwrap_or_default();
+    let user = percent_decode_str(url.username()).decode_utf8_lossy().to_string();
+    let auth = match url.password() {
+        Some(pw) => format!("{user}:{}", percent_decode_str(pw).decode_utf8_lossy()),
+        None => user,
+    };
+    if auth.is_empty() {
+        return Err(LinkError::Malformed("no auth"));
+    }
+    let address = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
+    let sni = match get(&["sni", "peer"]) {
+        s if !s.is_empty() => s,
+        _ => address.clone(),
+    };
+    Ok(Server {
+        id: String::new(),
+        name: decode_name(url.fragment()),
+        protocol: Protocol::Hysteria2,
+        address,
+        port: url.port().unwrap_or(443),
+        network: "hysteria".into(),
+        security: "tls".into(),
+        sni,
+        host: String::new(),
+        path: String::new(),
+        link: link.to_string(),
+        params: Params {
+            id: auth,
+            alpn: split_list(&get(&["alpn"])),
+            pcs: cert_hashes(&get(&["pinsha256", "pcs"])),
+            obfs: get(&["obfs"]),
+            obfs_password: get(&["obfs-password", "obfs_password"]),
+            allow_insecure: matches!(get(&["insecure", "allowinsecure"]).as_str(), "1" | "true"),
+            ..Params::default()
+        },
     })
 }
 
@@ -540,6 +656,9 @@ pub fn wgdashboard_conf(body: &str) -> Option<String> {
 /// base64. Lines this client cannot read are skipped, not fatal: one exotic
 /// server must not hide the other twenty. A WireGuard `.conf` is one server.
 pub fn parse_subscription(body: &str) -> Vec<Server> {
+    if let Some(links) = crate::import::config_links(body) {
+        return links.iter().filter_map(|l| Server::parse(l).ok()).collect();
+    }
     if body.contains("[Interface]") {
         return wireguard_conf_to_link(body, "WireGuard").ok().and_then(|l| Server::parse(&l).ok()).into_iter().collect();
     }

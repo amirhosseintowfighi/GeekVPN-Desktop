@@ -9,6 +9,11 @@ name: Release
 # skipped, not faked: without the updater key there is no latest.json, and
 # without a certificate the installers are unsigned.
 #
+# Once every platform is built, `checksums` adds SHA256SUMS.txt to the
+# release and a signed build-provenance attestation for each file, so anyone
+# can check a download came from this workflow:
+#   gh attestation verify GeekVPN_x.y.z_x64-setup.exe --repo <owner>/<repo>
+#
 #   Secrets
 #     GEEK_API_BASE_PROD                  the backend, https://
 #     GEEK_BOOTSTRAP_PROXY                optional first-sign-in fallback,
@@ -151,3 +156,36 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           includeUpdaterJson: ${{ env.TAURI_SIGNING_PRIVATE_KEY != '' }}
           args: ${{ matrix.args }} --config ${{ runner.temp }}/release.conf.json
+
+  checksums:
+    name: Checksums and provenance
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download the release's files
+        shell: bash
+        run: |
+          mkdir -p assets
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir assets --skip-existing
+          rm -f assets/SHA256SUMS.txt
+          ls -la assets
+
+      - name: SHA256SUMS.txt
+        shell: bash
+        working-directory: assets
+        run: |
+          sha256sum -- * > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" ../SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            assets/*
+            SHA256SUMS.txt

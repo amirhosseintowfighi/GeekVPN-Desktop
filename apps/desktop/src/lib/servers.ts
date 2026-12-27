@@ -1,3 +1,4 @@
+import { faDigits } from "./fa";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { inTauri } from "./platform";
@@ -13,7 +14,7 @@ export type Failover = "off" | "lost" | "1000" | "2000" | "3000";
 export type RuleAction = "direct" | "proxy" | "block";
 
 export interface CustomRule {
-  /** `example.com` (and its subdomains), `full:…`, `keyword:…`, an IP or CIDR. */
+  /** `example.com` (and its subdomains), `full:…`, `keyword:…`, `geosite:…`, an IP or CIDR. */
   value: string;
   action: RuleAction;
 }
@@ -39,7 +40,7 @@ export interface AppRouting {
 export interface ServerView {
   id: string;
   name: string;
-  protocol: "vless" | "vmess" | "trojan" | "shadowsocks";
+  protocol: "vless" | "vmess" | "trojan" | "shadowsocks" | "wireguard" | "hysteria2";
   address: string;
   port: number;
   network: string;
@@ -70,12 +71,26 @@ export type SourceKind =
   | { kind: "link" }
   | { kind: "manual" };
 
+/** What a subscription link's own headers say about it. */
+export interface SubMeta {
+  upload?: number | null;
+  download?: number | null;
+  total?: number | null;
+  /** Unix seconds. */
+  expire?: number | null;
+  title?: string | null;
+  updateHours?: number | null;
+  supportUrl?: string | null;
+  webPageUrl?: string | null;
+}
+
 export type Source = {
   id: string;
   name: string;
   url: string | null;
   links: string[];
   updatedAt: number | null;
+  meta?: SubMeta | null;
 } & SourceKind;
 
 export interface ServersView {
@@ -189,6 +204,7 @@ export const servers = {
   removeSource: (id: string) => call<ServersView>("servers_remove_source", { id }),
   set: (settings: ServerSettings) => call<ServersView>("servers_set", { settings }),
   test: () => call<ServersView>("servers_test"),
+  cancelTest: () => call<void>("servers_test_cancel"),
   onChanged: (f: () => void) => on<null>("servers://changed", () => f()),
   onDelay: (f: (r: { id: string; ms: number }) => void) => on("servers://delay", f),
 };
@@ -299,3 +315,40 @@ export const tools = {
   onSpeed: (f: (p: { phase: "ping" | "download" | "upload"; mbps: number }) => void) => on("speed://progress", f),
   coreLog: () => call<string>("core_log"),
 };
+
+/**
+ * A delay result landing mid-test: the server's number changes, and with
+ * «کمترین پینگ» the list re-ranks itself at once, the way the backend sorts
+ * it (fastest answer first, no answer last, starred on top, ties in
+ * subscription order), instead of waiting for the whole run.
+ */
+export function withDelay(list: ServerView[], id: string, ms: number, byPing: boolean): ServerView[] {
+  const next = list.map((s) => (s.id === id ? { ...s, delayMs: ms } : s));
+  if (!byPing) return next;
+  const ping = (s: ServerView) => (s.delayMs !== null && s.delayMs > 0 ? s.delayMs : Number.MAX_SAFE_INTEGER);
+  const order = new Map(list.map((s, i) => [s.id, i]));
+  return [...next].sort(
+    (a, b) => Number(b.favorite) - Number(a.favorite) || ping(a) - ping(b) || (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0),
+  );
+}
+
+/**
+ * A link's traffic and time left as short Persian lines («۲۴٫۵ از ۲۰۰ گیگ»,
+ * «۲۸ روز مانده»), or nothing when its panel sends neither.
+ */
+export function metaLines(meta: SubMeta | null | undefined, nowSec = Date.now() / 1000): string[] {
+  if (!meta) return [];
+  const out: string[] = [];
+  const gib = (b: number) => {
+    const g = b / 1024 ** 3;
+    return faDigits(g >= 100 ? g.toFixed(0) : g.toFixed(1).replace(/\.0$/, ""));
+  };
+  const used = meta.upload != null || meta.download != null ? (meta.upload ?? 0) + (meta.download ?? 0) : null;
+  if (meta.total && meta.total > 0) out.push(`${gib(used ?? 0)} از ${gib(meta.total)} گیگ`);
+  else if (used !== null) out.push(`${gib(used)} گیگ مصرف · بدون محدودیت حجم`);
+  if (meta.expire && meta.expire > 0) {
+    const days = Math.ceil((meta.expire - nowSec) / 86400);
+    out.push(days > 0 ? `${faDigits(String(days))} روز مانده` : "منقضی شده");
+  }
+  return out;
+}

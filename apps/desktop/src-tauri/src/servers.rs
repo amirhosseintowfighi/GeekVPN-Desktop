@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use geek_config::{delay_config, parse_rule, parse_subscription, AppRouting, CustomRule, FailoverThreshold, Route, Server, MAX_RULES};
+use geek_config::{parse_rule, parse_subscription, AppRouting, CustomRule, FailoverThreshold, Route, Server, MAX_RULES};
 use geek_ipc::KillSwitch;
 use serde::Serialize;
 use serde_json::json;
@@ -13,10 +13,17 @@ use tokio::sync::Mutex;
 
 use crate::auth::AuthState;
 use crate::store::{IpOverride, Mode, ServerView, Source, SourceKind, Store};
-use crate::tunnel::{probe_url, ConnectOptions, Stage, Tunnel, TunnelState};
+use crate::tunnel::{probe_url, Candidate, ConnectOptions, Stage, Tunnel, TunnelState};
 
 pub const CHANGED: &str = "servers://changed";
 pub const DELAY: &str = "servers://delay";
+/// Servers tested at once. Each is an in-process instance with no ports,
+/// so this is bounded by the network, not by the machine.
+const TEST_CONCURRENCY: usize = 32;
+/// Hours between updates of a link whose provider names no interval.
+const LINK_UPDATE_HOURS: u32 = 12;
+/// A server that has not answered by then is blocked or too slow to use.
+const TEST_TIMEOUT_MS: u64 = 6000;
 
 pub struct ServersState {
     pub store: Mutex<Store>,
@@ -100,6 +107,7 @@ pub async fn servers_refresh(
 ) -> Result<ServersView, String> {
     let api = auth.session.api().clone();
     let mut problems = Vec::new();
+    let via = state.tunnel.local_proxies().await;
 
     if auth.session.user().await.is_some() {
         let cards = auth
@@ -111,22 +119,29 @@ pub async fn servers_refresh(
             .await
             .map_err(|e| e.user_message())?;
         let previous: Vec<Source> = state.store.lock().await.data.sources.clone();
+        // Every service at once: the slowest one sets the pace, not the sum.
+        let fetched = futures_util::future::join_all(cards.iter().map(|card| {
+            let (api, via) = (api.clone(), via.clone());
+            async move {
+                let url = card.subscription_url.clone().filter(|u| !u.trim().is_empty())?;
+                // Expired or suspended services keep their card but offer no servers.
+                let body = if card.state == "active" { Some(subscription_body(&api, &url, &via).await.map(|(b, _)| b)) } else { None };
+                Some((url, body))
+            }
+        }))
+        .await;
         let mut account = Vec::new();
-        for card in cards {
-            let Some(url) = card.subscription_url.clone().filter(|u| !u.trim().is_empty()) else { continue };
+        for (card, got) in cards.into_iter().zip(fetched) {
+            let Some((url, body)) = got else { continue };
             let id = format!("geek-{}", card.subscription_id);
             let old_links = previous.iter().find(|s| s.id == id).map(|s| s.links.clone()).unwrap_or_default();
-            // Expired or suspended services keep their card but offer no servers.
-            let links = if card.state == "active" {
-                match subscription_body(&api, &url).await {
-                    Ok(body) => parse_subscription(&body).into_iter().map(|s| s.link).collect(),
-                    Err(e) => {
-                        problems.push(e.user_message());
-                        old_links
-                    }
+            let links = match body {
+                Some(Ok(body)) => parse_subscription(&body).into_iter().map(|s| s.link).collect(),
+                Some(Err(e)) => {
+                    problems.push(e.user_message());
+                    old_links
                 }
-            } else {
-                Vec::new()
+                None => Vec::new(),
             };
             account.push(Source {
                 id,
@@ -143,6 +158,7 @@ pub async fn servers_refresh(
                 url: Some(url),
                 links,
                 updated_at: Some(now()),
+                meta: None,
             });
         }
         let mut store = state.store.lock().await;
@@ -151,6 +167,21 @@ pub async fn servers_refresh(
         store.data.sources = account.into_iter().chain(manual).collect();
     }
 
+    problems.extend(refresh_links(&app, &state, &api, None).await);
+    let v = changed(&app, &state).await?;
+    match problems.first() {
+        // Partial success still returns the list; the UI shows the problem.
+        Some(p) if v.servers.is_empty() => Err(p.clone()),
+        _ => Ok(v),
+    }
+}
+
+/// Downloads the customer's own subscription links (all, or those in
+/// `only`) at once, each over every route, and keeps what their headers
+/// say. A link that cannot be fetched keeps its last servers. The problems,
+/// in the customer's words.
+pub async fn refresh_links(app: &AppHandle, state: &ServersState, api: &geek_api::ApiClient, only: Option<&[String]>) -> Vec<String> {
+    let via = state.tunnel.local_proxies().await;
     let links: Vec<(String, String)> = state
         .store
         .lock()
@@ -158,31 +189,94 @@ pub async fn servers_refresh(
         .data
         .sources
         .iter()
-        .filter(|s| matches!(s.kind, SourceKind::Link))
+        .filter(|s| matches!(s.kind, SourceKind::Link) && only.is_none_or(|o| o.contains(&s.id)))
         .filter_map(|s| s.url.clone().map(|u| (s.id.clone(), u)))
         .collect();
-    for (id, url) in links {
-        match subscription_body(&api, &url).await {
-            Ok(body) => {
-                let fresh: Vec<String> = parse_subscription(&body).into_iter().map(|s| s.link).collect();
-                if let Some(src) = state.store.lock().await.data.sources.iter_mut().find(|s| s.id == id) {
-                    src.links = fresh;
-                    src.updated_at = Some(now());
-                }
-            }
-            Err(e) => problems.push(e.user_message()),
-        }
-    }
+    let fetched = futures_util::future::join_all(links.iter().map(|(_, url)| subscription_body(api, url, &via))).await;
+    let mut problems = Vec::new();
     {
         let mut store = state.store.lock().await;
-        crate::desktop::check_expiry(&app, &mut store.data);
+        for ((id, url), got) in links.into_iter().zip(fetched) {
+            match got {
+                Ok((body, meta)) => {
+                    let fresh: Vec<String> = parse_subscription(&body).into_iter().map(|s| s.link).collect();
+                    if let Some(src) = store.data.sources.iter_mut().find(|s| s.id == id) {
+                        // An empty answer keeps the last servers: a panel
+                        // briefly returning nothing must not empty the list.
+                        if !fresh.is_empty() {
+                            src.links = fresh;
+                        }
+                        src.updated_at = Some(now());
+                        // The provider's own title replaces the host name.
+                        if let Some(t) = meta.title.clone().filter(|_| src.name == host_of(&url)) {
+                            src.name = t;
+                        }
+                        src.meta = (!meta.is_empty()).then_some(meta);
+                    }
+                }
+                Err(e) => problems.push(e.user_message()),
+            }
+        }
+        crate::desktop::check_expiry(app, &mut store.data);
+        let _ = store.save();
     }
-    let v = changed(&app, &state).await?;
-    match problems.first() {
-        // Partial success still returns the list; the UI shows the problem.
-        Some(p) if v.servers.is_empty() => Err(p.clone()),
-        _ => Ok(v),
-    }
+    problems
+}
+
+fn host_of(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default()
+}
+
+/// Every few minutes: links whose update interval has passed (the
+/// provider's own `profile-update-interval`, else 12 hours) are downloaded
+/// again, and their servers retested if anything changed.
+pub fn watch_links(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            let state = app.state::<ServersState>();
+            let due: Vec<String> = {
+                let store = state.store.lock().await;
+                let now = now();
+                store
+                    .data
+                    .sources
+                    .iter()
+                    .filter(|s| matches!(s.kind, SourceKind::Link))
+                    .filter(|s| {
+                        let hours = s.meta.as_ref().and_then(|m| m.update_hours).unwrap_or(LINK_UPDATE_HOURS) as i64;
+                        s.updated_at.is_none_or(|t| now - t >= hours * 3600)
+                    })
+                    .map(|s| s.id.clone())
+                    .collect()
+            };
+            if !due.is_empty() {
+                let before: Vec<Vec<String>> = links_of(&state, &due).await;
+                let api = app.state::<AuthState>().session.api().clone();
+                for p in refresh_links(&app, &state, &api, Some(&due)).await {
+                    eprintln!("geekvpn: subscription update: {p}");
+                }
+                if links_of(&state, &due).await != before {
+                    let _ = changed(&app, &state).await;
+                    let _ = servers_test(app.clone(), app.state::<ServersState>()).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+    });
+}
+
+async fn links_of(state: &ServersState, ids: &[String]) -> Vec<Vec<String>> {
+    let store = state.store.lock().await;
+    ids.iter().map(|id| store.data.sources.iter().find(|s| &s.id == id).map(|s| s.links.clone()).unwrap_or_default()).collect()
+}
+
+/// New servers are tested straight away, in the background.
+fn test_soon(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = servers_test(app.clone(), app.state::<ServersState>()).await;
+    });
 }
 
 /// «افزودن لینک»: a subscription URL, or share links (one or many lines).
@@ -195,26 +289,29 @@ pub async fn servers_add(
 ) -> Result<ServersView, String> {
     let text = text.trim();
     if text.starts_with("http://") || text.starts_with("https://") {
-        let body = subscription_body(auth.session.api(), text).await.map_err(|e| e.user_message())?;
+        let via = state.tunnel.local_proxies().await;
+        let (body, meta) = subscription_body(auth.session.api(), text, &via).await.map_err(|e| e.user_message())?;
         let servers = parse_subscription(&body);
         if servers.is_empty() {
             return Err("این لینک اشتراک سروری که برنامه بشناسد نداشت.".into());
         }
-        let host = url::Url::parse(text).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        let name = meta.title.clone().unwrap_or_else(|| host_of(text));
         let mut store = state.store.lock().await;
         store.data.sources.retain(|s| s.url.as_deref() != Some(text));
         store.data.sources.push(Source {
             id: format!("link-{}", servers[0].id),
-            name: host,
+            name,
             kind: SourceKind::Link,
             url: Some(text.to_string()),
             links: servers.into_iter().map(|s| s.link).collect(),
             updated_at: Some(now()),
+            meta: (!meta.is_empty()).then_some(meta),
         });
+        crate::desktop::check_expiry(&app, &mut store.data);
     } else {
         let parsed: Vec<Server> = parse_subscription(text);
         if parsed.is_empty() {
-            return Err("لینکی که برنامه بشناسد پیدا نشد (vless، vmess، trojan، ss یا لینک اشتراک).".into());
+            return Err("لینکی که برنامه بشناسد پیدا نشد (vless، vmess، trojan، ss، hysteria2، wireguard، کانفیگ Clash/sing-box یا لینک اشتراک).".into());
         }
         let mut store = state.store.lock().await;
         let manual = match store.data.sources.iter().position(|s| matches!(s.kind, SourceKind::Manual)) {
@@ -227,6 +324,7 @@ pub async fn servers_add(
                     url: None,
                     links: Vec::new(),
                     updated_at: None,
+                    meta: None,
                 });
                 store.data.sources.len() - 1
             }
@@ -238,6 +336,7 @@ pub async fn servers_add(
             }
         }
     }
+    test_soon(&app);
     changed(&app, &state).await
 }
 
@@ -453,19 +552,23 @@ pub async fn servers_test(app: AppHandle, state: State<'_, ServersState>) -> Res
         }
     });
     // Round 0: every server on its own address.
-    let tested = |s: &Server, ip: Option<&str>| {
-        let mut c = delay_config(s, ip);
-        tuning.apply(&mut c);
-        c
-    };
+    let bind = state.tunnel.test_interface().await;
+    let tested = |s: &Server, ip: Option<&str>| crate::tunnel::probe_config(s, ip, &tuning, bind.as_deref());
     let mut items: Vec<_> = views.iter().map(|v| json!({ "id": v.server.id, "config": tested(&v.server, None) })).collect();
     for ip in &ips {
         for v in &scannable {
             items.push(json!({ "id": format!("{}@{ip}", v.server.id), "config": tested(&v.server, Some(ip)) }));
         }
     }
+    // Everything at once, up to the engine's limit: the run takes about as
+    // long as the slowest answer, not the sum of them.
+    let rounds = items.len().div_ceil(TEST_CONCURRENCY) as u64;
     let result = core
-        .call("test.delay", json!({ "items": items, "url": probe_url(), "concurrency": 8 }), Duration::from_secs(180))
+        .call(
+            "test.delay",
+            json!({ "items": items, "url": probe_url(), "concurrency": TEST_CONCURRENCY, "timeoutMs": TEST_TIMEOUT_MS }),
+            Duration::from_millis(TEST_TIMEOUT_MS * rounds + 15_000),
+        )
         .await;
     forward.abort();
     let result = result.map_err(|e| crate::tunnel::core_message(&e))?;
@@ -500,6 +603,7 @@ pub async fn servers_test(app: AppHandle, state: State<'_, ServersState>) -> Res
                 }
             }
             store.data.delays.insert(v.server.id.clone(), best.0);
+            store.data.tested_at.insert(v.server.id.clone(), now);
             let _ = app.emit(DELAY, json!({ "id": v.server.id, "ms": best.0 }));
         }
     }
@@ -521,23 +625,24 @@ pub async fn tunnel_connect(app: AppHandle) -> Result<(), String> {
 /// A subscription's body. A WGDashboard share page (what the bot hands out
 /// for a WireGuard service, as the URL itself or as the body behind it) has
 /// no config in it: its public `sharePeer/get` API returns the `.conf`.
-pub async fn subscription_body(api: &geek_api::ApiClient, url: &str) -> Result<String, geek_api::ApiError> {
+pub async fn subscription_body(api: &geek_api::ApiClient, url: &str, via: &[String]) -> Result<(String, geek_api::SubMeta), geek_api::ApiError> {
     let api_url = match geek_config::wgdashboard_share_api(url) {
         Some(a) => a,
         None => {
-            let body = api.fetch_subscription(url).await?;
+            let (body, meta) = api.fetch_subscription_meta(url, via).await?;
             match geek_config::wgdashboard_share_api(body.trim()) {
                 Some(a) if body.trim().lines().count() == 1 => a,
-                _ => return Ok(body),
+                _ => return Ok((body, meta)),
             }
         }
     };
-    let answer = api.fetch_subscription(&api_url).await?;
-    geek_config::wgdashboard_conf(&answer).ok_or_else(|| geek_api::ApiError::Http {
+    let (answer, meta) = api.fetch_subscription_meta(&api_url, via).await?;
+    let conf = geek_config::wgdashboard_conf(&answer).ok_or_else(|| geek_api::ApiError::Http {
         status: 404,
         title: "wireguard share".into(),
         message_fa: Some("لینک اشتراک WireGuard منقضی شده یا دیگر معتبر نیست. از ربات لینک تازه بگیر.".into()),
-    })
+    })?;
+    Ok((conf, meta))
 }
 
 /// The same from the tray, the shortcut and auto-connect.
@@ -554,7 +659,7 @@ pub async fn connect(app: &AppHandle) -> Result<(), String> {
         }
     }
     let network = tauri::async_runtime::spawn_blocking(crate::scan::current_network).await.map_err(|e| e.to_string())?.key;
-    let (auto, needs_test, scan_first) = {
+    let (auto, untested, scan_first) = {
         let store = state.store.lock().await;
         let auto = store.data.auto_select;
         // Smart connect: a CDN-fronted service with no fresh clean addresses
@@ -566,26 +671,30 @@ pub async fn connect(app: &AppHandle) -> Result<(), String> {
             .collect();
         let fresh = scannable.iter().any(|v| !store.fresh_ips(v, &network, now() * 1000).is_empty());
         let scan_first = (auto && !scannable.is_empty() && !fresh).then(|| scannable[0].server.id.clone());
-        (auto, auto && (store.fastest().is_empty() || scan_first.is_some()), scan_first)
+        (auto, store.fastest().is_empty(), scan_first)
     };
-    if let Some(id) = scan_first {
+    if let Some(id) = scan_first.as_ref() {
         state.tunnel.stage(app, Stage::FindingIp).await;
-        let _ = crate::scan::run_scan(app, &id, false, 3, Some(Duration::from_secs(15))).await;
-    }
-    if needs_test {
+        let _ = crate::scan::run_scan(app, id, false, 3, Some(Duration::from_secs(15))).await;
+        // The clean addresses only count once the test has tried them.
         state.tunnel.stage(app, Stage::Testing).await;
         servers_test(app.clone(), state.clone()).await?;
     }
+    // Nothing tested yet: no full test first. The connect races the list
+    // itself and the first server to answer wins; the full test runs after,
+    // in the background, to fill in the list.
+    let test_after = auto && untested && scan_first.is_none();
     let (candidates, opts) = {
         let store = state.store.lock().await;
+        let now_ms = now() * 1000;
         let chosen = store.data.selected.as_deref().and_then(|id| store.find_view(id));
         let list: Vec<ServerView> = match (auto, chosen) {
             (false, Some(v)) => vec![v],
             (false, None) | (true, _) => {
                 let fast = store.fastest();
                 if fast.is_empty() {
-                    // Nothing answered the test: try the list as it stands,
-                    // the probe URL itself may be what is blocked.
+                    // Nothing answered a test (or none ran): race the list as
+                    // it stands; the probe URL itself may be what is blocked.
                     store.pool()
                 } else {
                     fast
@@ -596,7 +705,8 @@ pub async fn connect(app: &AppHandle) -> Result<(), String> {
             .into_iter()
             .map(|v| {
                 let over = store.address_override(&v, &network);
-                (v.server, over)
+                let fresh_ms = store.fresh(&v.server.id, now_ms);
+                Candidate { server: v.server, over, fresh_ms }
             })
             .collect::<Vec<_>>();
         let d = &store.data;
@@ -618,40 +728,71 @@ pub async fn connect(app: &AppHandle) -> Result<(), String> {
         state.store.lock().await.data.selected = Some(server_id.clone());
     }
     let _ = state.store.lock().await.save();
+    if test_after {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<ServersState>();
+            let _ = servers_test(app.clone(), state).await;
+        });
+    }
     Ok(())
 }
 
-/// The failover monitor found the running connection bad: retest, and move
-/// to the fastest server if it is not the one in use. Nothing answering
-/// means the network itself is the likely problem: stay put.
-pub async fn failover(app: &AppHandle) {
+/// The running connection stopped answering well: move to the best server
+/// that answers now, without dropping the current one first. The last test
+/// results give the order (no full retest in the way); the leading servers
+/// are raced and the winner takes over in place. With no results yet, a
+/// test runs first. Nothing answering means the network itself is the
+/// likely problem: stay put.
+/// True when the connection moved.
+pub async fn failover(app: &AppHandle) -> bool {
     let state = app.state::<ServersState>();
     let current = match &*state.tunnel.state.lock().await {
         TunnelState::On { server_id, .. } => server_id.clone(),
-        _ => return,
+        _ => return false,
     };
-    if servers_test(app.clone(), state.clone()).await.is_err() {
-        return;
+    if state.store.lock().await.fastest().is_empty() && servers_test(app.clone(), state.clone()).await.is_err() {
+        return false;
     }
     let network = tauri::async_runtime::spawn_blocking(crate::scan::current_network).await.map(|n| n.key).unwrap_or_default();
-    let best = {
+    let others: Vec<Candidate> = {
         let store = state.store.lock().await;
-        store.fastest().into_iter().next().map(|v| {
-            let over = store.address_override(&v, &network);
-            (v.server, over)
-        })
+        store
+            .fastest()
+            .into_iter()
+            .filter(|v| v.server.id != current)
+            .map(|v| {
+                let over = store.address_override(&v, &network);
+                Candidate { server: v.server, over, fresh_ms: None }
+            })
+            .collect()
     };
-    let Some((server, over)) = best else { return };
-    if server.id == current {
-        return;
-    }
-    if state.tunnel.switch(app, &server, over.as_deref()).await.is_ok() {
-        let mut store = state.store.lock().await;
-        store.data.selected = Some(server.id.clone());
-        let _ = store.save();
-        drop(store);
-        crate::desktop::notify(app, "سرور عوض شد", &format!("اتصال کند شده بود؛ به {} منتقل شد.", crate::desktop::plain(&server.name)));
-    }
+    let moved = match state.tunnel.switch_best(app, &others).await {
+        Ok(server) => {
+            let mut store = state.store.lock().await;
+            store.data.selected = Some(server.id.clone());
+            let _ = store.save();
+            drop(store);
+            crate::desktop::notify(app, "سرور عوض شد", &format!("اتصال خوب کار نمی‌کرد؛ به {} منتقل شد.", crate::desktop::plain(&server.name)));
+            true
+        }
+        Err(_) => false,
+    };
+    // Fresh numbers for the list and for the next failover.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<ServersState>();
+        let _ = servers_test(app.clone(), state).await;
+    });
+    moved
+}
+
+/// «توقف تست»: every running delay test stops; what already answered stays.
+#[tauri::command]
+pub async fn servers_test_cancel(state: State<'_, ServersState>) -> Result<(), String> {
+    let core = state.tunnel.core().await?;
+    core.call("test.cancel", json!({}), Duration::from_secs(3)).await.map_err(|e| crate::tunnel::core_message(&e))?;
+    Ok(())
 }
 
 #[tauri::command]

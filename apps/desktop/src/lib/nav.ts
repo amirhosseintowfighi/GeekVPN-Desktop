@@ -24,6 +24,17 @@ export const NAV: readonly NavItem[] = [
  * null when the key is not one of ours. `code` is used so the shortcut works
  * on a Persian keyboard layout, where the digit keys type ۱…۹.
  */
+/**
+ * Ctrl+T (⌘T) tests the servers, or stops a test that is running; Ctrl+U
+ * (⌘U) updates the subscriptions. Physical keys, as above.
+ */
+export type ShortcutAction = "test" | "refresh";
+export function shortcutAction(e: Pick<KeyboardEvent, "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">, mac: boolean): ShortcutAction | null {
+  const mod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  if (!mod || e.altKey || e.shiftKey) return null;
+  return e.code === "KeyT" ? "test" : e.code === "KeyU" ? "refresh" : null;
+}
+
 export function shortcutTarget(e: Pick<KeyboardEvent, "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">, mac: boolean): string | null {
   const mod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
   if (!mod || e.altKey || e.shiftKey) return null;

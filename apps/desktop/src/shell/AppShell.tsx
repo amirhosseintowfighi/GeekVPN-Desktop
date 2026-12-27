@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router";
-import { shortcutTarget } from "../lib/nav";
+import { shortcutAction, shortcutTarget } from "../lib/nav";
 import { currentOs } from "../lib/platform";
 import { useTunnel } from "../lib/TunnelContext";
 import { Backdrop, lightFor } from "./Backdrop";
@@ -13,7 +13,7 @@ export function AppShell() {
   const os = useMemo(currentOs, []);
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  const { state } = useTunnel();
+  const { state, test, refresh } = useTunnel();
   const tunnel = state.status === "on" ? "on" : state.status === "connecting" ? "busy" : "off";
 
   useEffect(() => {
@@ -22,11 +22,17 @@ export function AppShell() {
       if (to) {
         e.preventDefault();
         void navigate(to);
+        return;
+      }
+      const act = shortcutAction(e, os === "macos");
+      if (act) {
+        e.preventDefault();
+        void (act === "test" ? test() : refresh());
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navigate, os]);
+  }, [navigate, os, test, refresh]);
 
   return (
     <div dir="rtl" className="relative h-full w-full overflow-hidden bg-bg text-on-bg">

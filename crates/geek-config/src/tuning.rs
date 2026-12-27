@@ -79,13 +79,15 @@ impl Tuning {
         for o in outs.iter_mut().filter(|o| o["tag"] == "proxy") {
             let security = o["streamSettings"]["security"].as_str().unwrap_or_default().to_string();
             let network = o["streamSettings"]["network"].as_str().unwrap_or_default().to_string();
-            if self.fragment && matches!(security.as_str(), "tls" | "reality") {
+            // Hysteria2 is QUIC over UDP: TLS fragments and Mux do not apply.
+            let quic = o["protocol"] == "hysteria";
+            if self.fragment && !quic && matches!(security.as_str(), "tls" | "reality") {
                 o["streamSettings"]["sockopt"]["dialerProxy"] = json!("fragment");
                 needs_fragment = true;
             }
             let vision = o["settings"]["vnext"][0]["users"][0]["flow"].as_str().is_some_and(|f| !f.is_empty());
             let wireguard = o["protocol"] == "wireguard";
-            if self.mux && !vision && !wireguard && !matches!(network.as_str(), "xhttp" | "grpc") {
+            if self.mux && !vision && !wireguard && !quic && !matches!(network.as_str(), "xhttp" | "grpc") {
                 o["mux"] = json!({ "enabled": true, "concurrency": 8, "xudpConcurrency": 16, "xudpProxyUDP443": "reject" });
             }
         }

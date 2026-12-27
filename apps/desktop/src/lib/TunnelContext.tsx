@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { errorText } from "./auth";
 import { useAuth } from "./AuthContext";
 import { windowLabel } from "./desktop";
-import { servers, tunnel, type ServerSettings, type ServersView, type TunnelState, type TunnelStats } from "./servers";
+import { servers, tunnel, withDelay, type ServerSettings, type ServersView, type TunnelState, type TunnelStats } from "./servers";
 
 /** Seconds of speed history the live graph keeps. */
 export const HISTORY = 60;
@@ -45,7 +45,7 @@ export function TunnelProvider({ children }: { children: ReactNode }) {
     const offs = [
       servers.onChanged(() => void reload()),
       servers.onDelay((r) =>
-        setView((v) => v && { ...v, servers: v.servers.map((s) => (s.id === r.id ? { ...s, delayMs: r.ms } : s)) }),
+        setView((v) => v && { ...v, servers: withDelay(v.servers, r.id, r.ms, v.sortByPing) }),
       ),
       tunnel.onState((s) => {
         setState(s);
@@ -98,6 +98,11 @@ export function TunnelProvider({ children }: { children: ReactNode }) {
       if (v) setView(v);
     },
     test: async () => {
+      // A second press while a test runs stops it; the results so far stay.
+      if (testing) {
+        await servers.cancelTest().catch(() => {});
+        return;
+      }
       setTesting(true);
       const v = await guard(() => servers.test());
       if (v) setView(v);

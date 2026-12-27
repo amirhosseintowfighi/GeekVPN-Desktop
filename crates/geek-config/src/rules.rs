@@ -2,7 +2,10 @@
 //! address each, sent direct, through the VPN, or blocked. Both engines get
 //! the same rules: Xray in proxy mode, sing-box in TUN mode.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
+
+use crate::geo::RuleLists;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,6 +36,9 @@ pub enum Target {
     Keyword(String),
     /// An address or a range: `1.2.3.4`, `10.0.0.0/8`, `2001:db8::/32`.
     Cidr(String),
+    /// A list from the shipped geosite file: `geosite:category-ads-all`
+    /// blocks ads, `geosite:google` sends Google one way.
+    Geosite(String),
 }
 
 pub const MAX_RULES: usize = 200;
@@ -46,6 +52,14 @@ pub fn parse_rule(input: &str) -> Result<Target, String> {
     }
     if let Some(rest) = v.strip_prefix("full:") {
         return domain(rest).map(Target::Full);
+    }
+    if let Some(rest) = v.strip_prefix("geosite:") {
+        let name = rest.trim();
+        return if !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '!' | '@')) {
+            Ok(Target::Geosite(name.into()))
+        } else {
+            Err("نام فهرست geosite فقط حروف انگلیسی، عدد و خط تیره می‌گیرد؛ مثل geosite:category-ads-all".into())
+        };
     }
     if let Some(rest) = v.strip_prefix("keyword:") {
         let word = rest.trim();
@@ -113,6 +127,7 @@ pub fn display(t: &Target) -> String {
         Target::Full(d) => format!("full:{d}"),
         Target::Keyword(k) => format!("keyword:{k}"),
         Target::Cidr(c) => c.clone(),
+        Target::Geosite(g) => format!("geosite:{g}"),
     }
 }
 
@@ -132,6 +147,7 @@ pub fn xray_rules(rules: &[CustomRule]) -> Vec<Value> {
                 // A plain string is Xray's substring match.
                 Target::Keyword(k) => json!({ "type": "field", "outboundTag": tag, "domain": [k] }),
                 Target::Cidr(c) => json!({ "type": "field", "outboundTag": tag, "ip": [c] }),
+                Target::Geosite(g) => json!({ "type": "field", "outboundTag": tag, "domain": [format!("geosite:{g}")] }),
             })
         })
         .collect()
@@ -139,7 +155,9 @@ pub fn xray_rules(rules: &[CustomRule]) -> Vec<Value> {
 
 /// sing-box route rules and the DNS rules that go with them: a site sent
 /// direct is also looked up by the local resolver, as its traffic is.
-pub fn singbox_rules(rules: &[CustomRule]) -> (Vec<Value>, Vec<Value>) {
+/// `sites` holds the `geosite:` lists the rules name, read from the geo
+/// file; a list that is missing there is skipped.
+pub fn singbox_rules(rules: &[CustomRule], sites: &BTreeMap<String, RuleLists>) -> (Vec<Value>, Vec<Value>) {
     let mut route = vec![];
     let mut dns = vec![];
     for r in rules {
@@ -151,6 +169,16 @@ pub fn singbox_rules(rules: &[CustomRule]) -> (Vec<Value>, Vec<Value>) {
             Target::Full(d) => json!({ "domain": [d] }),
             Target::Keyword(k) => json!({ "domain_keyword": [k] }),
             Target::Cidr(c) => json!({ "ip_cidr": [c] }),
+            Target::Geosite(g) => {
+                let Some(l) = sites.get(g).filter(|l| !l.is_empty()) else { continue };
+                let mut m = serde_json::Map::new();
+                for (k, v) in [("domain", &l.domain), ("domain_suffix", &l.domain_suffix), ("domain_keyword", &l.domain_keyword), ("domain_regex", &l.domain_regex)] {
+                    if !v.is_empty() {
+                        m.insert(k.into(), json!(v));
+                    }
+                }
+                Value::Object(m)
+            }
         };
         let is_domain = !matches!(target, Target::Cidr(_));
         match r.action {
@@ -260,7 +288,7 @@ mod tests {
         assert_eq!(x[1]["ip"], json!(["10.0.0.0/8"]));
         assert_eq!(x[2]["outboundTag"], "block");
 
-        let (route, dns) = singbox_rules(&rules);
+        let (route, dns) = singbox_rules(&rules, &BTreeMap::new());
         assert_eq!(
             route[0],
             json!({ "domain_suffix": ["digikala.com"], "outbound": "direct" })

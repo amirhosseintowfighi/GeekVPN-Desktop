@@ -78,6 +78,9 @@ pub struct TunSpec {
     /// Refuse IPv6 instead of sending it through the tunnel.
     #[serde(default)]
     pub block_ipv6: bool,
+    /// The `geosite:` lists `rules` name, read from the shipped geo file.
+    #[serde(default)]
+    pub sites: std::collections::BTreeMap<String, RuleLists>,
 }
 
 /// What the helper decides on its own about the machine.
@@ -136,7 +139,7 @@ pub fn tun_config(spec: &TunSpec, host: &TunHost) -> Value {
             dns_rules.push(json!({ "process_path": apps, "invert": true, "server": "local" }));
         }
     }
-    let (custom, custom_dns) = singbox_rules(&spec.rules);
+    let (custom, custom_dns) = singbox_rules(&spec.rules, &spec.sites);
     rules.extend(custom);
     dns_rules.extend(custom_dns);
     let mut rule_set = vec![];

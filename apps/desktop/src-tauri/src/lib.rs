@@ -3,12 +3,14 @@ mod backup;
 mod cap;
 mod deeplink;
 mod desktop;
+mod diagnose;
 mod history;
 mod lan;
 mod leak;
 mod lock;
 mod networks;
 mod report;
+mod resilience;
 mod scan;
 mod servers;
 mod shop;
@@ -143,6 +145,16 @@ pub fn run() {
             let tunnel = Arc::new(tunnel::Tunnel::new(core_binary()?, geo_dir(app)?, data.join("proxy-snapshot.json"), data.join("usage.json"), data.join("history.json")));
             // A previous run that died connected left the system proxy on.
             tunnel.recover();
+            // The engine (and the geo files it loads) start now, not on the
+            // first click: the first connect or test pays nothing for it.
+            {
+                let tunnel = tunnel.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = tunnel.core().await {
+                        eprintln!("geekvpn: engine prewarm failed: {e}");
+                    }
+                });
+            }
             let saved = store::Store::load(data.join("servers.json"));
             let settings = saved.data.clone();
             app.manage(lock::LockState::new(&settings.lock));
@@ -159,6 +171,7 @@ pub fn run() {
             desktop::setup(app, &settings, resume)?;
             deeplink::setup(app);
             networks::watch(app.handle().clone());
+            servers::watch_links(app.handle().clone());
             app.manage(timer::TimerState::default());
             timer::watch(app.handle().clone());
             cap::watch(app.handle().clone());
@@ -179,6 +192,7 @@ pub fn run() {
             servers::servers_remove_source,
             servers::servers_set,
             servers::servers_test,
+            servers::servers_test_cancel,
             servers::tunnel_state,
             servers::tunnel_connect,
             servers::tunnel_disconnect,
