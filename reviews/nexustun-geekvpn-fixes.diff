@@ -272,6 +272,161 @@ index 1baeef2..1b6c597 100644
      for ip in &ips {
          for v in &scannable {
              items.push(json!({ "id": format!("{}@{ip}", v.server.id), "config": tested(&v.server, Some(ip)) }));
+diff --git a/apps/desktop/src-tauri/src/tools.rs b/apps/desktop/src-tauri/src/tools.rs
+index 043c1cc..ed6162c 100644
+--- a/apps/desktop/src-tauri/src/tools.rs
++++ b/apps/desktop/src-tauri/src/tools.rs
+@@ -1,7 +1,7 @@
+ //! «تست سرعت» and «لاگ هسته».
+ //!
+-//! The speed test is the Android app's: Cloudflare's speed endpoints, five
+-//! pings (the median counts), then download and upload, each stopped at ten
++//! The speed test is the Android app's: Cloudflare's speed endpoints, up to
++//! twenty pings (the median counts), then download and upload, each stopped at ten
+ //! seconds or its byte budget. Connected in proxy mode it goes through the
+ //! local HTTP proxy; in TUN mode the app's own traffic is in the tunnel
+ //! anyway; disconnected it measures the network itself.
+@@ -18,7 +18,11 @@ use crate::tunnel::TunnelState;
+ 
+ pub const PROGRESS: &str = "speed://progress";
+ const BASE: &str = "https://speed.cloudflare.com";
+-const PINGS: usize = 5;
++const PINGS: usize = 20;
++/// The pings stop here even if fewer were sent (a slow link).
++const PING_PHASE: Duration = Duration::from_secs(4);
++/// One without an answer by now is lost.
++const PING_TIMEOUT: Duration = Duration::from_secs(3);
+ const DOWNLOAD_BYTES: u64 = 50_000_000;
+ const UPLOAD_BYTES: u64 = 20_000_000;
+ const PHASE: Duration = Duration::from_secs(10);
+@@ -35,6 +39,9 @@ pub struct SpeedRun {
+ pub struct SpeedResult {
+     ping_ms: Option<u64>,
+     jitter_ms: Option<u64>,
++    /// The spread behind the median: a line can have a good ping and still
++    /// stutter in calls and games.
++    quality: Option<Quality>,
+     download_mbps: Option<f64>,
+     upload_mbps: Option<f64>,
+     /// Through the tunnel, or the network itself.
+@@ -50,6 +57,35 @@ fn mbps(bytes: u64, elapsed: Duration) -> f64 {
+     }
+ }
+ 
++#[derive(Debug, Serialize, PartialEq)]
++#[serde(rename_all = "camelCase")]
++pub struct Quality {
++    min_ms: u64,
++    max_ms: u64,
++    /// 95 of 100 pings are at least this quick (nearest rank).
++    p95_ms: u64,
++    /// Pings far above the usual one: twice the median, and 30 ms more.
++    spikes: usize,
++    /// Pings with no answer, of `sent`.
++    lost: usize,
++    sent: usize,
++}
++
++/// `None` when nothing came back.
++fn quality(pings: &[u64], lost: usize) -> Option<Quality> {
++    let mut v = pings.to_vec();
++    v.sort_unstable();
++    let mid = median(v.clone())?;
++    Some(Quality {
++        min_ms: v[0],
++        max_ms: v[v.len() - 1],
++        p95_ms: v[(v.len() * 95).div_ceil(100) - 1],
++        spikes: v.iter().filter(|p| **p >= mid * 2 && **p >= mid + 30).count(),
++        lost,
++        sent: v.len() + lost,
++    })
++}
++
+ /// The middle value, so one slow handshake does not set the number.
+ fn median(mut v: Vec<u64>) -> Option<u64> {
+     v.sort_unstable();
+@@ -93,20 +129,34 @@ async fn measure(app: &AppHandle, run: &SpeedRun, proxy: Option<u16>) -> Result<
+     };
+ 
+     // Ping: time to first byte of an empty download.
+-    let mut pings = vec![];
+-    for _ in 0..PINGS {
+-        if cancelled() {
++    let ask = |limit: Duration| {
++        let req = client.get(format!("{BASE}/__down?bytes=0")).timeout(limit);
++        async move {
++            let start = Instant::now();
++            let r = req.send().await.ok().filter(|r| r.status().is_success())?;
++            let _ = r.bytes().await;
++            Some(start.elapsed().as_millis() as u64)
++        }
++    };
++    // The first opens the connection (DNS, TCP, TLS), which is not the
++    // line's ping; it only stands in if nothing after it answers.
++    let mut opened = None;
++    for _ in 0..3 {
++        if opened.is_some() || cancelled() {
+             break;
+         }
+-        let start = Instant::now();
+-        if let Ok(r) = client.get(format!("{BASE}/__down?bytes=0")).send().await {
+-            if r.status().is_success() {
+-                let _ = r.bytes().await;
+-                pings.push(start.elapsed().as_millis() as u64);
+-            }
++        opened = ask(Duration::from_secs(30)).await;
++    }
++    let (mut pings, mut lost) = (vec![], 0);
++    let start = Instant::now();
++    while opened.is_some() && pings.len() + lost < PINGS && start.elapsed() < PING_PHASE && !cancelled() {
++        match ask(PING_TIMEOUT).await {
++            Some(ms) => pings.push(ms),
++            None => lost += 1,
+         }
+     }
+-    let ping = median(pings.clone());
++    let quality = quality(&pings, lost);
++    let ping = median(pings.clone()).or(opened);
+     if ping.is_none() {
+         return Err("به سرور تست سرعت (Cloudflare) نرسید.".into());
+     }
+@@ -179,7 +229,7 @@ async fn measure(app: &AppHandle, run: &SpeedRun, proxy: Option<u16>) -> Result<
+         }
+         emit("upload", up.unwrap_or(0.0));
+     }
+-    Ok(SpeedResult { ping_ms: ping, jitter_ms: jitter, download_mbps: down, upload_mbps: up, through_vpn: false })
++    Ok(SpeedResult { ping_ms: ping, jitter_ms: jitter, quality, download_mbps: down, upload_mbps: up, through_vpn: false })
+ }
+ 
+ /// «لاگ هسته»: the last lines geekcore wrote (Xray's log), for problem
+@@ -200,6 +250,27 @@ mod tests {
+         assert_eq!(super::median(vec![90, 30, 400, 50, 60]), Some(60));
+         assert_eq!(super::median(vec![]), None);
+     }
++
++    #[test]
++    fn quality_shows_what_the_median_hides() {
++        assert_eq!(super::quality(&[], 3), None);
++        let one = super::quality(&[40], 0).unwrap();
++        assert_eq!((one.min_ms, one.p95_ms, one.max_ms, one.spikes, one.sent), (40, 40, 40, 0, 1));
++        // 18 steady pings and two stalls, one lost.
++        let mut v = vec![50; 18];
++        v.extend([400, 300]);
++        let q = super::quality(&v, 1).unwrap();
++        assert_eq!((q.min_ms, q.p95_ms, q.max_ms), (50, 300, 400));
++        assert_eq!((q.spikes, q.lost, q.sent), (2, 1, 21));
++        // On a very quick line, doubling a few ms is no spike.
++        assert_eq!(super::quality(&[5, 5, 5, 12], 0).unwrap().spikes, 0);
++    }
++
++    #[test]
++    fn the_app_reads_quality_in_camel_case() {
++        let v = serde_json::to_value(super::quality(&[10, 20], 1)).unwrap();
++        assert_eq!(v, serde_json::json!({ "minMs": 10, "maxMs": 20, "p95Ms": 20, "spikes": 0, "lost": 1, "sent": 3 }));
++    }
+ }
+ 
+ /// «IP خروجی»: the address and country the internet sees, asked through
 diff --git a/apps/desktop/src-tauri/src/tunnel.rs b/apps/desktop/src-tauri/src/tunnel.rs
 index 6fa75e3..7383154 100644
 --- a/apps/desktop/src-tauri/src/tunnel.rs
@@ -486,6 +641,312 @@ index 6fa75e3..7383154 100644
 +        assert_ne!(ports.socks, ports.http);
 +        assert!(ports_note(ports).is_some());
 +        drop(held);
++    }
++}
+diff --git a/apps/desktop/src/lib/servers.ts b/apps/desktop/src/lib/servers.ts
+index a42b239..e2da25c 100644
+--- a/apps/desktop/src/lib/servers.ts
++++ b/apps/desktop/src/lib/servers.ts
+@@ -295,6 +295,8 @@ export type ScanEvent =
+ export interface SpeedResult {
+   pingMs: number | null;
+   jitterMs: number | null;
++  /** The spread behind the median ping; not shown yet. */
++  quality: { minMs: number; maxMs: number; p95Ms: number; spikes: number; lost: number; sent: number } | null;
+   downloadMbps: number | null;
+   uploadMbps: number | null;
+   throughVpn: boolean;
+diff --git a/crates/geek-api/src/client.rs b/crates/geek-api/src/client.rs
+index 1548f82..a24cbd2 100644
+--- a/crates/geek-api/src/client.rs
++++ b/crates/geek-api/src/client.rs
+@@ -30,6 +30,8 @@ pub struct ApiClient {
+     /// `socks` was not compiled or the data was corrupt — then sign-in is
+     /// direct-only.
+     bootstrap: Option<reqwest::Client>,
++    /// Subscription links on the normal route, with their own redirect rules.
++    subs: reqwest::Client,
+     base: Url,
+ }
+ 
+@@ -41,9 +43,11 @@ impl ApiClient {
+             .build()
+             .map_err(|e| ApiError::Network(e.to_string()))?;
+         let bootstrap = crate::bootstrap::build_bootstrap_client(user_agent);
++        let subs = subs_builder().user_agent(user_agent).build().map_err(|e| ApiError::Network(e.to_string()))?;
+         Ok(Self {
+             http,
+             bootstrap,
++            subs,
+             base,
+         })
+     }
+@@ -220,12 +224,12 @@ impl ApiClient {
+         if !matches!(parsed.scheme(), "https" | "http") {
+             return Err(ApiError::Decode("subscription url must be http(s)://".into()));
+         }
+-        let mut clients = vec![self.http.clone()];
+-        if let Ok(c) = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(10)).build() {
++        let mut clients = vec![self.subs.clone()];
++        if let Ok(c) = subs_builder().no_proxy().build() {
+             clients.push(c);
+         }
+         for p in via {
+-            if let Some(c) = reqwest::Proxy::all(p).ok().and_then(|p| reqwest::Client::builder().proxy(p).connect_timeout(Duration::from_secs(10)).build().ok()) {
++            if let Some(c) = reqwest::Proxy::all(p).ok().and_then(|p| subs_builder().proxy(p).build().ok()) {
+                 clients.push(c);
+             }
+         }
+@@ -302,10 +306,29 @@ async fn send<T: DeserializeOwned>(req: RequestBuilder, auth: Auth) -> Result<T,
+     })
+ }
+ 
++/// What every route to a subscription link shares. No `Referer`: it would
++/// hand the link, token included, to whoever it redirects to.
++fn subs_builder() -> reqwest::ClientBuilder {
++    reqwest::Client::builder()
++        .connect_timeout(Duration::from_secs(10))
++        .redirect(crate::redirect::policy())
++        .referer(false)
++}
++
+ /// One route of `fetch_subscription_meta`.
+ async fn fetch_one(client: reqwest::Client, url: String) -> Result<(String, crate::SubMeta), ApiError> {
+     const MAX: usize = 2 * 1024 * 1024;
+-    let mut resp = client.get(&url).timeout(REQUEST_TIMEOUT).send().await?;
++    let mut resp = client.get(&url).timeout(REQUEST_TIMEOUT).send().await.map_err(|e| {
++        if e.is_redirect() {
++            ApiError::Http {
++                status: e.status().map_or(302, |s| s.as_u16()),
++                title: "unsafe subscription redirect".into(),
++                message_fa: Some("لینک اشتراک به آدرس ناامنی هدایت می‌شود و باز نشد. از فروشنده لینک تازه بگیر.".into()),
++            }
++        } else {
++            e.into()
++        }
++    })?;
+     if !resp.status().is_success() {
+         return Err(ApiError::Http {
+             status: resp.status().as_u16(),
+@@ -334,3 +357,50 @@ async fn fetch_one(client: reqwest::Client, url: String) -> Result<(String, crat
+     }
+     Ok((body, meta))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use wiremock::matchers::path;
++    use wiremock::{Mock, MockServer, ResponseTemplate};
++
++    /// Names on the internet, answered by a mock standing in as the proxy.
++    async fn through(server: &MockServer, url: &str) -> Result<(String, crate::SubMeta), ApiError> {
++        let c = subs_builder().proxy(reqwest::Proxy::all(server.uri()).unwrap()).build().unwrap();
++        fetch_one(c, url.into()).await
++    }
++
++    async fn redirect(server: &MockServer, from: &str, to: &str) {
++        Mock::given(path(from)).respond_with(ResponseTemplate::new(302).insert_header("location", to)).mount(server).await;
++    }
++
++    #[tokio::test]
++    async fn a_moved_subscription_is_followed_without_telling_its_token() {
++        let server = MockServer::start().await;
++        redirect(&server, "/sub/TOKEN", "http://new.example/s").await;
++        Mock::given(path("/s")).respond_with(ResponseTemplate::new(200).set_body_string("vless://x")).mount(&server).await;
++        assert_eq!(through(&server, "http://old.example/sub/TOKEN").await.unwrap().0, "vless://x");
++        let asked = server.received_requests().await.unwrap();
++        assert_eq!(asked.len(), 2);
++        assert!(asked[1].headers.get("referer").is_none());
++    }
++
++    #[tokio::test]
++    async fn a_redirect_into_the_local_network_is_never_asked() {
++        let server = MockServer::start().await;
++        redirect(&server, "/sub", "http://192.168.1.1/reboot").await;
++        let e = through(&server, "http://a.example/sub").await.unwrap_err();
++        assert!(matches!(&e, ApiError::Http { title, .. } if title.contains("redirect")), "{e}");
++        assert!(!e.is_transient());
++        assert!(e.user_message().contains("ناامن"));
++        assert_eq!(server.received_requests().await.unwrap().len(), 1);
++    }
++
++    #[tokio::test]
++    async fn a_redirect_loop_ends() {
++        let server = MockServer::start().await;
++        redirect(&server, "/loop", "http://a.example/loop").await;
++        assert!(through(&server, "http://a.example/loop").await.is_err());
++        assert_eq!(server.received_requests().await.unwrap().len(), 6);
++    }
++}
+diff --git a/crates/geek-api/src/lib.rs b/crates/geek-api/src/lib.rs
+index ce25827..0c28414 100644
+--- a/crates/geek-api/src/lib.rs
++++ b/crates/geek-api/src/lib.rs
+@@ -9,6 +9,7 @@ mod client;
+ mod error;
+ mod login;
+ mod miniapp;
++mod redirect;
+ mod session;
+ mod submeta;
+ mod types;
+diff --git a/crates/geek-api/src/redirect.rs b/crates/geek-api/src/redirect.rs
+new file mode 100644
+index 0000000..b026e0c
+--- /dev/null
++++ b/crates/geek-api/src/redirect.rs
+@@ -0,0 +1,152 @@
++//! Where a subscription link may redirect to.
++//!
++//! The link itself is the secret (its token is in the URL), and whoever
++//! answers it can point the app anywhere. So a redirect may not drop https
++//! for http, may not lead from the internet into this machine or its local
++//! network, and there are at most five of them. A panel the customer runs on
++//! their own network may still redirect within it.
++//!
++//! Only addresses written in the URL are judged: a name that resolves to a
++//! private address is not caught here.
++//!
++//! The rules follow NexusTun's subscription service (GPL-3.0); this is a
++//! separate implementation.
++
++use std::net::{IpAddr, Ipv4Addr};
++
++use reqwest::redirect::Policy;
++use url::{Host, Url};
++
++const MAX_REDIRECTS: usize = 5;
++
++pub(crate) fn policy() -> Policy {
++    Policy::custom(|attempt| match check(attempt.previous(), attempt.url()) {
++        Ok(()) => attempt.follow(),
++        Err(why) => attempt.error(why),
++    })
++}
++
++/// `previous`: every URL asked so far, the customer's own link first.
++fn check(previous: &[Url], next: &Url) -> Result<(), &'static str> {
++    if previous.len() > MAX_REDIRECTS {
++        return Err("too many redirects");
++    }
++    match next.scheme() {
++        "https" => {}
++        "http" if previous.last().is_none_or(|p| p.scheme() == "http") => {}
++        "http" => return Err("redirect from https to http"),
++        _ => return Err("redirect to another scheme"),
++    }
++    if is_local(next) && !previous.first().is_some_and(is_local) {
++        return Err("redirect into the local network");
++    }
++    Ok(())
++}
++
++fn is_local(url: &Url) -> bool {
++    match url.host() {
++        Some(Host::Domain(d)) => {
++            let d = d.trim_end_matches('.');
++            d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local")
++        }
++        Some(Host::Ipv4(ip)) => is_local_ip(ip.into()),
++        Some(Host::Ipv6(ip)) => is_local_ip(ip.into()),
++        None => true,
++    }
++}
++
++fn is_local_ip(ip: IpAddr) -> bool {
++    match ip {
++        IpAddr::V4(ip) => {
++            let shared = ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]);
++            shared
++                || ip.octets()[0] == 0
++                || ip.is_private()
++                || ip.is_loopback()
++                || ip.is_link_local()
++                || ip.is_multicast()
++                || ip == Ipv4Addr::BROADCAST
++        }
++        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
++            Some(v4) => is_local_ip(v4.into()),
++            None => {
++                let head = ip.segments()[0];
++                // fc00::/7 (unique local) and fe80::/10 (link-local).
++                ip.is_loopback()
++                    || ip.is_unspecified()
++                    || ip.is_multicast()
++                    || head & 0xfe00 == 0xfc00
++                    || head & 0xffc0 == 0xfe80
++            }
++        },
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn go(from: &[&str], to: &str) -> Result<(), &'static str> {
++        let from: Vec<Url> = from.iter().map(|u| Url::parse(u).unwrap()).collect();
++        check(&from, &Url::parse(to).unwrap())
++    }
++
++    #[test]
++    fn ordinary_redirects_are_followed() {
++        assert_eq!(go(&["https://a.example/s"], "https://b.example/s"), Ok(()));
++        assert_eq!(go(&["http://a.example/s"], "https://a.example/s"), Ok(()));
++        assert_eq!(go(&["http://a.example/s"], "http://b.example/s"), Ok(()));
++        assert_eq!(go(&["https://a.example/s"], "https://104.16.1.1/s"), Ok(()));
++    }
++
++    #[test]
++    fn https_is_never_dropped() {
++        assert!(go(&["https://a.example/s"], "http://a.example/s").is_err());
++        assert!(go(
++            &["http://a.example/", "https://a.example/"],
++            "http://a.example/"
++        )
++        .is_err());
++        assert!(go(&["https://a.example/s"], "ftp://a.example/s").is_err());
++    }
++
++    #[test]
++    fn the_local_network_is_out_of_reach_from_outside() {
++        for to in [
++            "https://127.0.0.1/",
++            "https://10.10.34.35/",
++            "https://192.168.1.1/",
++            "https://172.16.0.1/",
++            "https://169.254.169.254/",
++            "https://100.64.0.1/",
++            "https://0.0.0.0/",
++            "https://localhost/",
++            "https://printer.local/",
++            "https://[::1]/",
++            "https://[fd00::1]/",
++            "https://[fe80::1]/",
++            "https://[::ffff:192.168.1.1]/",
++            "https://2130706433/",
++            "https://0x7f.1/",
++        ] {
++            assert!(go(&["https://a.example/s"], to).is_err(), "{to}");
++        }
++        // The first link decides, not a hop in between.
++        assert!(go(
++            &["https://a.example/", "https://b.example/"],
++            "https://10.0.0.1/"
++        )
++        .is_err());
++        // The customer's own panel at home.
++        assert_eq!(
++            go(&["http://192.168.1.10/s"], "http://192.168.1.10:8080/s"),
++            Ok(())
++        );
++    }
++
++    #[test]
++    fn five_redirects_and_no_more() {
++        assert_eq!(go(&["https://a.example/"; 5], "https://a.example/"), Ok(()));
++        assert!(go(&["https://a.example/"; 6], "https://a.example/").is_err());
 +    }
 +}
 diff --git a/crates/geek-config/src/endpoint.rs b/crates/geek-config/src/endpoint.rs
@@ -855,7 +1316,7 @@ index 9424f30..a99b9c0 100644
  /// Where the system proxy should point.
  #[derive(Debug, Clone, Serialize, Deserialize)]
 diff --git a/crates/geek-netplat/src/proxy.rs b/crates/geek-netplat/src/proxy.rs
-index 78e2853..02209e1 100644
+index 78e2853..0655316 100644
 --- a/crates/geek-netplat/src/proxy.rs
 +++ b/crates/geek-netplat/src/proxy.rs
 @@ -31,8 +31,18 @@ pub struct MacService {
@@ -1114,7 +1575,7 @@ index 78e2853..02209e1 100644
                      (k.to_string(), on, host, port)
                  })
                  .collect();
-@@ -293,8 +426,16 @@ mod imp {
+@@ -293,18 +426,26 @@ mod imp {
                  .filter(|l| !l.is_empty() && !l.starts_with("There aren't"))
                  .map(String::from)
                  .collect();
@@ -1131,8 +1592,13 @@ index 78e2853..02209e1 100644
 +            let s = &svc.name;
              let http = spec.http_port.to_string();
              let socks = spec.socks_port.to_string();
-             ns(&["-setwebproxy", &s, ProxySpec::HOST, &http])?;
-@@ -304,7 +445,7 @@ mod imp {
+-            ns(&["-setwebproxy", &s, ProxySpec::HOST, &http])?;
+-            ns(&["-setsecurewebproxy", &s, ProxySpec::HOST, &http])?;
+-            ns(&["-setsocksfirewallproxy", &s, ProxySpec::HOST, &socks])?;
++            ns(&["-setwebproxy", s, ProxySpec::HOST, &http])?;
++            ns(&["-setsecurewebproxy", s, ProxySpec::HOST, &http])?;
++            ns(&["-setsocksfirewallproxy", s, ProxySpec::HOST, &socks])?;
+             let mut args = vec!["-setproxybypassdomains", s.as_str()];
              args.extend(BYPASS.iter().copied());
              ns(&args)?;
          }
@@ -1311,316 +1777,203 @@ index 3e42d25..ee3df02 100644
  - **فهرست ایران یکی است**: sing-box 1.12+ فایل‌های geo ایکس‌ری را نمی‌خواند. اپ `geoip:ir` و `geosite:category-ir` را از همان `geoip.dat` و `geosite.dat` که همراه دارد بیرون می‌کشد (پارسر protobuf کوچک در `geek-config`) و inline به sing-box می‌دهد. پس «هوشمند» در هر دو حالت با یک داده مسیر می‌دهد.
    - تغییر نسبت به طرح فاز ۰: در حالت پروکسی سیستم هنوز Xray مسیر را تعیین می‌کند (فاز ۳a) و در حالت TUN، sing-box.
  - **Kill Switch** فقط در حالت TUN است، همان‌طور که در طراحی آمده. چیزی که بیرون می‌رود: loopback، کارت TUN، اتصال‌های خود sing-box، DHCP و در صورت اجازه شبکه‌ی محلی. بقیه بسته است. اتصال‌های sing-box در هر سیستم‌عامل این‌طور شناخته می‌شوند:
-diff --git a/reviews/nexustun/report.md b/reviews/nexustun/report.md
-new file mode 100644
-index 0000000..9ae7c82
---- /dev/null
-+++ b/reviews/nexustun/report.md
-@@ -0,0 +1,221 @@
-+# بازبینی NexusTun و نقشهٔ انتقال به GeekVPN-Desktop
+diff --git a/scripts/fetch-geo.sh b/scripts/fetch-geo.sh
+index 8e05bf5..aa487f2 100755
+--- a/scripts/fetch-geo.sh
++++ b/scripts/fetch-geo.sh
+@@ -2,85 +2,73 @@
+ # The geo files Xray's routing reads (geosite:category-ir, geoip:ir,
+ # geoip:private), from the same source as the Android app's AAR.
+ #
+-# Versions are pinned in geo.lock.json (tag + sha256). Without that file
+-# the script still works but warns and only checks size — CI must have the
+-# lock file. Update it: scripts/fetch-geo.sh --update-lock
++# geo.lock.json pins the release and the sha256 of every file; anything else
++# is refused. To move to the newest releases:
++#   scripts/fetch-geo.sh --update-lock
++# which also checks the files against the checksums published with them.
+ set -euo pipefail
+ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+-DIR="$ROOT/apps/desktop/src-tauri/resources/geo"
+-LOCK="$ROOT/scripts/geo.lock.json"
+-mkdir -p "$DIR"
++DIR="${GEO_DIR:-$ROOT/apps/desktop/src-tauri/resources/geo}"
++LOCK="${GEO_LOCK:-$ROOT/scripts/geo.lock.json}"
++RULES=https://github.com/Loyalsoldier/v2ray-rules-dat
++GEOIP=https://github.com/Loyalsoldier/geoip
++PRIVATE=geoip-only-cn-private.dat
+ 
+-update_lock=false
+-[[ "${1:-}" == --update-lock ]] && update_lock=true
++fail() { echo "fetch-geo: $*" >&2; exit 1; }
++get() { curl -fsSL --retry 3 "$1" -o "$2"; }
++sha256_of() {
++  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
++}
++# jq on Windows ends its lines with CRLF.
++lock() { jq -r "$1 // empty" "$LOCK" | tr -d '\r'; }
++newest() { git ls-remote --tags --refs "$1" | sed 's|.*refs/tags/||' | grep -E '^[0-9]{12}$' | sort | tail -1; }
+ 
+-# Pinned versions (update via --update-lock). Fallback to latest if no lock.
+-if [[ -f "$LOCK" && "$update_lock" == false ]]; then
+-  base=$(jq -r '.v2ray_rules_dat.url' "$LOCK" 2>/dev/null || echo "")
+-  geosite_tag=$(jq -r '.v2ray_rules_dat.tag' "$LOCK" 2>/dev/null || echo "")
+-  geoip_private_url=$(jq -r '.geoip_private.url' "$LOCK" 2>/dev/null || echo "")
+-  if [[ -n "$base" && -n "$geoip_private_url" ]]; then
+-    echo "using pinned geo from $LOCK ($geosite_tag)"
+-    curl -fsSL "$base/geoip.dat" -o "$DIR/geoip.dat"
+-    curl -fsSL "$base/geosite.dat" -o "$DIR/geosite.dat"
+-    curl -fsSL "$geoip_private_url" -o "$DIR/geoip-only-cn-private.dat"
+-    # Verify sha256 if present in lock file
+-    if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
+-      for f in geoip.dat geosite.dat geoip-only-cn-private.dat; do
+-        expected=$(jq -r --arg k "$f" '.sha256[$k] // empty' "$LOCK" 2>/dev/null || echo "")
+-        if [[ -n "$expected" ]]; then
+-          if command -v sha256sum >/dev/null 2>&1; then
+-            actual=$(sha256sum "$DIR/$f" | cut -d' ' -f1)
+-          else
+-            actual=$(shasum -a 256 "$DIR/$f" | cut -d' ' -f1)
+-          fi
+-          if [[ "$actual" != "$expected" ]]; then
+-            echo "sha256 mismatch for $f: expected $expected, got $actual" >&2
+-            exit 1
+-          fi
+-          echo "sha256 ok: $f"
+-        fi
+-      done
+-    fi
+-  else
+-    echo "warning: geo.lock.json malformed, falling back to latest" >&2
+-    base=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download
+-    curl -fsSL "$base/geoip.dat" -o "$DIR/geoip.dat"
+-    curl -fsSL "$base/geosite.dat" -o "$DIR/geosite.dat"
+-    curl -fsSL https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat \
+-      -o "$DIR/geoip-only-cn-private.dat"
+-  fi
++mkdir -p "$DIR"
++WORK="$(mktemp -d)"
++trap 'rm -rf "$WORK"' EXIT
 +
-+> وضعیت سند: **فاز A — یافته‌های اولیه** (۲۰۲۶-۱۲-۲۷). فاز B هنوز شروع نشده و منتظر تأیید مالک است.
-+> هر ارجاع به NexusTun نسبت به کامیت `4e7ffaa2ef32b725553316fe084c2c3b7ca5cee8` است (همان کامیتی که در پرامپت آمده).
-+> ارجاع‌های GeekVPN نسبت به برنچ `claude/beautiful-gates-mq59gh` در کامیت `1ed9456` است (main + PR #52).
-+> دستورهای اجراشده و خروجی‌شان: `reviews/nexustun/tests/validation.txt`.
++if [[ "${1:-}" == --update-lock ]]; then
++  tag="$(newest "$RULES")"
++  private_tag="$(newest "$GEOIP")"
++  [[ -n "$tag" && -n "$private_tag" ]] || fail "could not read the newest release tags"
++  base="$RULES/releases/download/$tag"
++  private_url="$GEOIP/releases/download/$private_tag/$PRIVATE"
+ else
+-  if [[ ! -f "$LOCK" ]]; then
+-    echo "warning: $LOCK not found — using latest without hash verification (not for CI)" >&2
+-  fi
+-  base=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download
+-  curl -fsSL "$base/geoip.dat" -o "$DIR/geoip.dat"
+-  curl -fsSL "$base/geosite.dat" -o "$DIR/geosite.dat"
+-  curl -fsSL https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat \
+-    -o "$DIR/geoip-only-cn-private.dat"
+-  if [[ "$update_lock" == true ]]; then
+-    tag=$(curl -fsSL https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest | jq -r '.tag_name' 2>/dev/null || echo "latest")
+-    if command -v sha256sum >/dev/null 2>&1; then
+-      sha_geoip=$(sha256sum "$DIR/geoip.dat" | cut -d' ' -f1)
+-      sha_geosite=$(sha256sum "$DIR/geosite.dat" | cut -d' ' -f1)
+-      sha_private=$(sha256sum "$DIR/geoip-only-cn-private.dat" | cut -d' ' -f1)
+-    else
+-      sha_geoip=$(shasum -a 256 "$DIR/geoip.dat" | cut -d' ' -f1)
+-      sha_geosite=$(shasum -a 256 "$DIR/geosite.dat" | cut -d' ' -f1)
+-      sha_private=$(shasum -a 256 "$DIR/geoip-only-cn-private.dat" | cut -d' ' -f1)
+-    fi
+-    jq -n \
+-      --arg tag "$tag" \
+-      --arg base "$base" \
+-      --arg priv_url "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat" \
+-      --arg s1 "$sha_geoip" --arg s2 "$sha_geosite" --arg s3 "$sha_private" \
+-      '{ v2ray_rules_dat: { tag: $tag, url: $base }, geoip_private: { url: $priv_url }, sha256: { "geoip.dat": $s1, "geosite.dat": $s2, "geoip-only-cn-private.dat": $s3 } }' > "$LOCK"
+-    echo "wrote $LOCK ($tag)"
+-  fi
++  [[ -f "$LOCK" ]] || fail "$LOCK is missing (scripts/fetch-geo.sh --update-lock writes one)"
++  tag="$(lock .v2ray_rules_dat.tag)"
++  base="$(lock .v2ray_rules_dat.url)"
++  private_url="$(lock .geoip_private.url)"
++  [[ -n "$base" && -n "$private_url" ]] || fail "$LOCK is malformed"
++  echo "using pinned geo from $LOCK ($tag)"
+ fi
+ 
+-for f in geoip.dat geosite.dat geoip-only-cn-private.dat; do
+-  [[ $(stat -c %s "$DIR/$f" 2>/dev/null || stat -f %z "$DIR/$f") -gt 10000 ]] || { echo "$f too small" >&2; exit 1; }
++get "$base/geoip.dat" "$WORK/geoip.dat"
++get "$base/geosite.dat" "$WORK/geosite.dat"
++get "$private_url" "$WORK/$PRIVATE"
 +
-+## ۰. محدودیت‌های این بازبینی (صادقانه)
++for f in geoip.dat geosite.dat "$PRIVATE"; do
++  if [[ "${1:-}" == --update-lock ]]; then
++    case "$f" in "$PRIVATE") sum="$private_url" ;; *) sum="$base/$f" ;; esac
++    get "$sum.sha256sum" "$WORK/$f.sha256sum"
++    want="$(cut -d' ' -f1 "$WORK/$f.sha256sum")"
++  else
++    want="$(lock ".sha256[\"$f\"]")"
++    [[ -n "$want" ]] || fail "no sha256 for $f in $LOCK"
++  fi
++  got="$(sha256_of "$WORK/$f")"
++  [[ "$got" == "$want" ]] || fail "sha256 mismatch for $f: expected $want, got $got"
++  echo "sha256 ok: $f"
+ done
 +
-+- **dotnet نصب نیست** (`which dotnet` → چیزی پیدا نشد). تست‌های NexusTun **اجرا نشدند**؛ همهٔ داوری‌ها دربارهٔ NexusTun از خواندن کد است. دستور بازتولید روی ویندوز: `dotnet test src/NexusTun.Core.Tests`.
-+- محیط من لینوکس است. هیچ فیلتر WFP، رجیستری یا netsh واقعاً اجرا نشد. رفتار «در زمان اجرا» در هر دو پروژه برای ویندوز **تأییدنشده** است، مگر جایی که صریحاً گفته شده.
-+- کلون NexusTun فقط خوانده شد و دست نخورد: `/tmp/claude-0/s/339608059440/scratchpad/ref/nexustun`.
++# Only checked files reach the app.
++for f in geoip.dat geosite.dat "$PRIVATE"; do mv -f "$WORK/$f" "$DIR/$f"; done
 +
-+## ۱. مشخصات واقعی NexusTun
-+
-+| مورد | مقدار مشاهده‌شده |
-+|---|---|
-+| کامیت | `4e7ffaa` (۲۰۲۶-۱۲-۲۶) «Detect tunnel strictly by IP/DNS instead of flag remark» |
-+| مجوز | GPL-3.0 (فایل `LICENSE`) |
-+| تعداد فایل‌ها | ۳۲۵ |
-+| `src/NexusTun.Core` | ۲۰ فایل، **۴٬۲۰۲ خط** .cs (پرامپت حدود ۳٬۱۰۰ خط گفته بود؛ عدد فعلی بیشتر است) |
-+| `src/NexusTun.Desktop` | ۴۲ فایل، ۹٬۲۲۱ خط cs+xaml |
-+| `src/ServiceLib` (از v2rayN) | ۲۲۹ فایل، ۴۲٬۵۵۹ خط — بیشتر حجم پروژه |
-+| `src/ServiceLib.UdpTest` | ۹ فایل، ۸۶۳ خط |
-+| تست‌ها | `NexusTun.Core.Tests`: ۵ فایل، **۳۰ تست** (۱۷ + ۴ + ۳ + ۳ + ۳)، TUnit |
-+| CI | **ندارد** (`.github` وجود ندارد) |
-+| زنجیرهٔ تأمین | `scripts/fetch-assets.ps1` نسخهٔ `latest` را می‌گیرد، بدون pin و بدون checksum (پایین‌تر) |
-+
-+## ۲. قابلیت‌ها و کیفیت آن‌ها (با فایل:خط)
-+
-+مسیرها نسبت به `src/NexusTun.Core/` هستند، مگر خلافش گفته شود.
-+
-+### ۲.۱ Kill Switch با WFP — `TunKillSwitch.cs`
-+
-+- **چه می‌کند:** یک سشن WFP **داینامیک** متعلق به پروسهٔ دسکتاپ باز می‌کند (`:40` `Flags = 1` یعنی `FWPM_SESSION_FLAG_DYNAMIC`). یک sublayer با بیشترین وزن می‌سازد (`:46`).
-+- **لایه‌ها** (GUIDها در `:13-20`، رمزگشایی من از روی مقدارهای شناخته‌شدهٔ WFP):
-+  - `Packet4` و `Packet6` = `FWPM_LAYER_OUTBOUND_IPPACKET_V4` و `_V6`
-+  - `Connect4` = `FWPM_LAYER_ALE_AUTH_CONNECT_V4`
-+- **قاعده‌ها:**
-+  - `:51` بلاک همهٔ بسته‌های خروجی v4 و v6 با وزن ۱.
-+  - `:52` اجازهٔ loopback با وزن ۱۴.
-+  - `:56` اجازهٔ بسته به **IP سرور**، برای هر پروسه.
-+  - `:57` بلاک ALE برای اتصال‌های **جدید** به IP سرور.
-+  - `:63` استثنای ALE فقط برای `xray.exe` و `sing-box.exe` به **IP + پورت سرور**.
-+  - `:76-94` اجازه برای آداپتور TUN، با LUID، وقتی آداپتور بالا آمد.
-+- **نقاط قوت:**
-+  1. فیلتر در لایهٔ **بسته** هم هست، پس جریان‌هایی که قبل از فعال شدن ساخته شده‌اند هم قطع می‌شوند (کامنت `:54`). ALE فقط اتصال جدید را می‌بیند.
-+  2. استثنای هسته فقط به **مقصد سرور** محدود است، نه همهٔ ترافیک هسته.
-+  3. همهٔ تغییرها داخل تراکنش‌اند (`:115-128`).
-+  4. آداپتور TUN بعداً و اتمیک جایگزین می‌شود (`:80-93`).
-+  5. تست چیدمان structها برای x64 دارد (`NativeFilterLayoutMatchesWindowsX64`).
-+- **ضعف‌ها و ریسک‌ها:**
-+  - فقط سرور **IPv4** را می‌پذیرد (`:29-30`).
-+  - **DHCP و LAN استثنا ندارند.** همهٔ بسته‌های غیر-loopback و غیر-TUN بلاک می‌شوند، پس تمدید lease روی جلسه‌های طولانی و چاپگر یا NAS محلی قطع می‌شوند. این از خواندن کد است و اجرا نشده.
-+  - چون سشن داینامیک است، اگر برنامهٔ دسکتاپ کرش کند، قاعده‌ها **فوراً حذف می‌شوند** (fail-open)، یعنی نشت بعد از کرش. حالت strict یا ماندگار ندارد.
-+  - Kill Switch با Split و Gaming **ناسازگار** است و بی‌صدا خاموش می‌شود: `NexusTunConnectionService.cs:100` و تست `LegacyGamingPathsMigrateAndKillSwitchDisablesSplitTunnel`.
-+
-+### ۲.۲ سیاست «Kill Switch فعال ⇒ fallback به Proxy ممنوع» — `NexusTunConnectionService.cs`
-+
-+- `:300` fallback به System Proxy فقط وقتی انجام می‌شود که `enableAutoTunFallback && !useTunKillSwitch`.
-+- `:30` پیام هشدار مخصوص fallback.
-+- **قوت:** اصل درستی است. وقتی کاربر Kill Switch خواسته، کاهش بی‌صدای پوشش ممنوع است.
-+
-+### ۲.۳ چرخهٔ پروفایل TUN — `TunAutoPilot.cs`
-+
-+- سه پروفایل پیش‌فرض (`:26-31`):
-+  - sing-box mixed با MTU 1408
-+  - sing-box gvisor با MTU 1280
-+  - Xray TUN با MTU 1280
-+- ترتیب (`:42-80`): تنظیم دستی کاربر، بعد پروفایل ذخیره‌شده، بعد بقیهٔ پیش‌فرض‌ها.
-+- **قوت:** ایدهٔ «آخرین ترکیب موفق را اول امتحان کن» ارزشمند است.
-+- **ضعف:**
-+  - پروفایل ذخیره‌شده **برای کل PC** است، نه برای هر شبکه (`:24`، یک فایل). کلید هویت شبکه فقط در Gaming وجود دارد.
-+  - `SaveWorkingProfile` اتمیک نیست و همهٔ خطاها را بی‌صدا قورت می‌دهد (`:96-102` `catch { }`).
-+  - پروفایل وقتی ذخیره می‌شود که پینگ از داخل تونل موفق باشد (`NexusTunConnectionService.cs:262-286`). این شرط خوبی است.
-+
-+### ۲.۴ پشتیبان پروکسی سیستم — `WindowsProxyBackup.cs`
-+
-+- **پشتیبان قبل از تغییر و «اولین اسنپ‌شات برنده است»:** `:20` اگر پشتیبان هست، دوباره نوشته نمی‌شود. پس بعد از کرش، تنظیم اصلی کاربر با پروکسی خودِ برنامه جایگزین نمی‌شود.
-+- **پوشش کامل‌تر** (`:11`): `ProxyEnable`، `ProxyServer`، `ProxyOverride`، `AutoConfigURL` و **`AutoDetect`**، به‌علاوهٔ همهٔ مقدارهای باینری زیر کلید `Connections` (`:24-26`، از جمله `DefaultConnectionSettings`).
-+- نوشتن tmp و سپس Move (`:29-30`)، **بدون fsync**.
-+- بازیابی، خبر دادن به WinINet و حذف پشتیبان فقط بعد از موفقیت (`:33-57`). تست: `BackupSurvivesFailureUntilSuccessfulRetry`.
-+
-+### ۲.۵ DNS هوشمند — `SmartDnsManager.cs`
-+
-+- **تغییر DNS کارت شبکه** با netsh (`:46-68`): فقط با دسترسی ادمین و فقط اگر پشتیبان قبلی وجود نداشته باشد. پشتیبان **قبل از** تغییر نوشته می‌شود (`:57-59`).
-+- **بازیابی با راستی‌آزمایی:** بعد از بازیابی، مقدار DNS دوباره خوانده و مقایسه می‌شود (`:81-82`).
-+- **پاک‌سازی کش:** `ipconfig /flushdns` (`:118`).
-+- **قوت:** الگوی «ژورنال، تغییر، راستی‌آزمایی» و ارسال آرگومان با `ArgumentList` (بدون تزریق shell، `:153-156`).
-+- **ضعف:**
-+  - فقط IPv4.
-+  - DNS ثابت روی کارت شبکه برای **همهٔ برنامه‌ها** عوض می‌شود. این تغییر سیستمیِ تهاجمی است.
-+
-+### ۲.۶ Resolve پیش‌ازاتصال دامنهٔ سرور — `EndpointDns.cs`
-+
-+- **دو ردهٔ resolver** (`:12-13`، `:30-71`): اول resolverهای خارجی (8.8.8.8، 1.1.1.1)، بعد داخلی (Shecan، Electro و…). هر رده ۲ ثانیه مهلت دارد و همهٔ resolverهای یک رده موازی پرسیده می‌شوند.
-+- **رد کردن جواب‌های مسموم/خصوصی** (`:75-87`): 10/8، 172.16/12، 192.168/16، 169.254/16، 100.64/10 و آدرس‌های ≥224 رد می‌شوند. **این برای ایران مهم است:** فیلترینگ برای دامنه‌های مسدود جواب‌هایی در 10.10.34.0/24 برمی‌گرداند.
-+- **حفظ SNI و Host:** وقتی آدرس به IP تبدیل می‌شود، اگر SNI خالی باشد دامنه در SNI می‌رود. Host برای ws/httpupgrade/xhttp و authority برای gRPC هم پر می‌شود (`:58-67`).
-+- **پوشش تست:** `ForeignFirst`، `DomesticAfterInvalidAnswers`، `TimeoutFallsBack`، `NoAnswersPreservesDomain`، `LiteralDoesNotQuery`، `CancellationDoesNotFallBack`.
-+- **ضعف:** پرس‌وجوها UDP/53 بدون رمزنگاری‌اند. خودِ پرس‌وجو دیده می‌شود، اما فقط دامنهٔ سرور را لو می‌دهد.
-+
-+### ۲.۷ پورت محلی آزاد — `NexusTunConnectionService.cs`
-+
-+- **انتخاب پورت:** یک بلوک پورت (`base..base+6`) بررسی می‌شود (`:161-167`، `:418-445`). اگر اشغال باشد، پورت موقت انتخاب و پیام داده می‌شود (`:115-119`، `:165`). تنظیم ذخیره‌شده تغییر نمی‌کند (تست `BusyProxyPortFallbackDoesNotChangeTheDefault`).
-+- **تلاش دوباره:** اگر هسته بلافاصله بمیرد و پورت اشغال شده باشد، یک بار دیگر با پورت جدید تلاش می‌کند (`:357-364`).
-+
-+### ۲.۸ امنیت دریافت اشتراک — `NexusTunSubscriptionService.cs`
-+
-+- **ریدایرکت دستی و امن:** حداکثر ۵ تغییر مسیر (`:393-394`، `:441`، `:454-463`). `IsSafeRedirect` (`:414-430`) تنزل https به http و ریدایرکت به IP خصوصی را رد می‌کند.
-+- **سقف حجم:** ۵ مگابایت.
-+- **تست‌ها:** `SubscriptionRedirectBlocksDowngradeAndPrivateTargets` و `SubscriptionRejectsOversizedBody`.
-+
-+### ۲.۹ پروفایل Gaming — `GamingProfiles.cs`
-+
-+- **کلید هویت شبکه** (`:71-82`): `nic.Id|gateway|DnsSuffix|اولین Unicast` به‌علاوهٔ مشخصات سرور و گزینه‌ها، هش‌شده با SHA-256.
-+- **انقضای حافظه:** هفت روز (`:93`).
-+- **امتیاز کیفیت** (`:43-59`): jitter، spike و نرخ موفقیت.
-+- **ضعف:** فایل‌ها tmp و سپس Move نوشته می‌شوند ولی fsync ندارند (`:103-104`)، و خطاها فقط لاگ می‌شوند.
-+- BITS و Delivery Optimization (`GamingBandwidth.cs`) مخصوص ویندوز است و منتقل نمی‌شود.
-+
-+### ۲.۱۰ مخفی‌کردن IP — `NexusTun.Desktop/MainWindow.xaml.cs`
-+
-+- `:58`، `:792`، `:1834-1836`، `:2095`: دکمه‌ای که IP نمایش‌داده‌شده را قبل از اسکرین‌شات ماسک می‌کند.
-+
-+### ۲.۱۱ زنجیرهٔ تأمین — `scripts/fetch-assets.ps1` (ضعف)
-+
-+- `:18` و `:26`: Xray و sing-box از `releases/latest`.
-+- `:43-44`: geo از `latest`.
-+- `:49-55`: SRSها از شاخهٔ متحرک `rule-set`.
-+- `:22`، `:30`، `:37`: فقط `Expand-Archive`. **هیچ pin نسخه، checksum یا امضایی بررسی نمی‌شود.** wintun نسخه دارد (`0.14.1`) ولی checksum ندارد.
-+
-+## ۳. ضعف‌ها و ریسک‌های NexusTun (خلاصه)
-+
-+| ضعف | شاهد | شدت |
-+|---|---|---|
-+| زنجیرهٔ تأمین بدون pin و checksum | `scripts/fetch-assets.ps1:18,26,43,49` | بالا |
-+| نبود CI | `.github` وجود ندارد | متوسط |
-+| Kill Switch بعد از کرش fail-open است | `TunKillSwitch.cs:40` (سشن داینامیک) | متوسط (انتخاب طراحی) |
-+| Kill Switch بدون استثنای DHCP و LAN | `TunKillSwitch.cs:49-57` | متوسط (اجرانشده) |
-+| Kill Switch بی‌صدا با Split و Gaming خاموش می‌شود | `NexusTunConnectionService.cs:100` | متوسط (UX) |
-+| ذخیرهٔ پروفایل غیراتمیک و `catch {}` | `TunAutoPilot.cs:96-102` | کم |
-+| فقط IPv4 (Kill Switch و DNS) | `TunKillSwitch.cs:29`، `SmartDnsManager.cs:42` | کم تا متوسط |
-+| تغییر DNS سیستمی برای همهٔ برنامه‌ها | `SmartDnsManager.cs:46-68` | متوسط |
-+| ۳۰ تست برای ۴٬۲۰۲ خط Core؛ UI و WFP واقعی تست نمی‌شوند | بخش ۱ | متوسط |
-+
-+## ۴. مقایسه با GeekVPN-Desktop (gap analysis اولیه)
-+
-+وضعیت: **بهتر** = GeekVPN معادل بهتر دارد · **دارد** = معادل دارد · **ناقص** = شکاف واقعی · **ندارد**.
-+
-+| مفهوم NexusTun | محل در GeekVPN | وضعیت | توضیح و شاهد |
-+|---|---|---|---|
-+| Kill Switch با WFP | `crates/geek-helper/src/firewall/windows.rs` | **بهتر در پوشش، ضعیف‌تر در یک نقطه** | GeekVPN: v4+v6، DHCP (`:225`)، LAN اختیاری (`:227`)، حالت strict ماندگار تا بعد از ریبوت، سه سیستم‌عامل. **ولی** فقط لایهٔ ALE را فیلتر می‌کند (`:133`)، پس جریانی که قبل از فعال شدن باز شده قطع نمی‌شود. همچنین کل ترافیک sing-box و geekcore را به هر مقصدی اجازه می‌دهد (`:218`). این برای مسیر هوشمند و Split لازم است. |
-+| Kill Switch ⇒ بدون fallback به Proxy | `tunnel.rs` | **دارد** | GeekVPN اصلاً fallback خودکار از TUN به Proxy ندارد. با Kill Switch غیر strict، اگر کلاینت برود، helper آن را آزاد می‌کند (`server.rs:212`)، و strict بعد از ریبوت دوباره اعمال می‌شود (`server.rs:154`). |
-+| Kill Switch و Split با هم | `singbox.rs` + `firewall/*` | **بهتر** | در GeekVPN برنامه‌های مستقیم از outbound مستقیم sing-box رد می‌شوند، که در WFP مجاز است. پس هر دو با هم کار می‌کنند. NexusTun یکی را خاموش می‌کند. |
-+| ژورنال پروکسی سیستم | `tunnel.rs:719-735`، `geek-netplat/src/proxy.rs:198-222` | **ناقص (P0)** | (۱) اسنپ‌شات **بعد از** تغییر رجیستری روی دیسک نوشته می‌شود (`tunnel.rs:730`) و اتمیک نیست (`std::fs::write`). کرش در این فاصله یعنی پروکسی به پورت مرده می‌ماند و بازیابی وجود ندارد. (۲) اگر `apply` وسط کار خطا بدهد، `AutoConfigURL` حذف شده (`proxy.rs:218`) ولی اسنپ‌شاتی برنمی‌گردد، پس PAC کاربر از دست می‌رود. (۳) `AutoDetect` و `Connections\DefaultConnectionSettings` در اسنپ‌شات نیستند. اثر واقعی (۳) روی ویندوز **تأیید نشده** است. |
-+| ژورنال helper (Kill Switch و PID) | `crates/geek-helper/src/state.rs:29-39` | **دارد** | tmp، fsync و rename. فقط مجوز 0600 صریح ندارد (helper با SYSTEM/root اجرا می‌شود). |
-+| Resolve پیش‌ازاتصال و رد جواب مسموم | `tunnel.rs:620-659` (`tun_bypass`) | **ناقص (P0)** | با resolver سیستم resolve می‌کند و جواب‌های 10.10.34.x را رد **نمی‌کند**. منطق `is_private` در `geek-config/src/cdn.rs:164` از قبل هست و قابل استفادهٔ دوباره است. در حالت Proxy خود Xray با DNS سیستم resolve می‌کند. باید بررسی شود. |
-+| SNI/Host/authority هنگام اتصال با IP | `geek-config/src/link.rs` (`parse_url` و `outbound`) | **احتمالاً دارد** | SNI به‌طور پیش‌فرض از host یا address پر می‌شود. برای «آدرس جایگزین» (IP تمیز اسکنر) اثبات کامل با تست هنوز مانده. |
-+| پورت محلی آزاد | `tunnel.rs:1233-1247` (`local_ports`) | **دارد، ناقص در UX** | اگر 10808/10809 اشغال باشند، پورت آزاد انتخاب می‌شود و تنظیم عوض نمی‌شود. ولی **به کاربر چیزی گفته نمی‌شود**. TOCTOU (bind، رها کردن، bind هسته) در هر دو پروژه هست. |
-+| پروفایل TUN (stack/MTU) برای هر شبکه | `geek-config/src/singbox.rs:107,111` | **ندارد** | MTU ثابت 9000 و stack ثابت `mixed`. هیچ چرخه یا حافظه‌ای نیست. هویت شبکه در `networks.rs` از قبل هست. |
-+| امنیت ریدایرکت اشتراک | `geek-api/src/client.rs:305-335` | **ناقص (P1)** | سقف ۲ مگابایت هست، ولی reqwest به‌طور پیش‌فرض تا ۱۰ ریدایرکت را دنبال می‌کند، از جمله https→http و مقصد خصوصی. |
-+| کیفیت اتصال (jitter و spike) | `tools.rs:37`، `Tools.tsx:220,312` | **دارد، ناقص** | jitter در صفحهٔ ابزارها هست. p95، spike و min/max نیست. |
-+| نمودار زندهٔ سرعت | `Home.tsx:190` (فقط عدد) | **ندارد** | فقط عدد لحظه‌ای نمایش داده می‌شود. |
-+| مخفی‌کردن IP | — | **ندارد** | — |
-+| DNS: DoH، بلاک IPv6، مستقیم ایران | `geek-config/src/tuning.rs`، `geo.rs`، `rules.rs` | **دارد و بهتر** | DoH در هسته و مسیر هوشمند ایران با geo. GeekVPN DNS کارت شبکه را دست نمی‌زند، که امن‌تر است. پاک‌سازی کش سیستم (`flushdns`) نیست. ارزش آن پایین است. |
-+| پیام پیشرفت و «چرا ناموفق شد» | `tunnel.rs` (`Stage`)، `diagnose.rs` | **دارد** | در PR #52 اضافه شد: تشخیص Server / Filtered / National / Offline. |
-+| کشف برنامه‌ها برای Split | `Split.tsx` | **ناقص (P2)** | انتخاب دستی هست. فهرست برنامه‌های در حال اجرا و آیکون نیست. |
-+| زنجیرهٔ تأمین | `scripts/*` | **بهتر، با یک شکاف** | hev pin و sha256 دارد (`fetch-hev.sh:14-19`)، sing-box با go.sum ساخته می‌شود، و release در PR #52 `SHA256SUMS` و attestation گرفت. **ولی** `scripts/geo.lock.json` → `sha256: {}` خالی است، پس geo فقط با tag pin شده و هش ندارد. |
-+| CI | `.github/workflows/ci.yml` | **بهتر** | NexusTun CI ندارد. |
-+
-+## ۵. یافتهٔ بهداشتی مستقل: `dump.rdb` (فوری)
-+
-+- `dump.rdb` در ریشهٔ مخزن **track شده است** (`git ls-files dump.rdb`). `.gitignore:8` آن را نادیده می‌گیرد، ولی فایل قبل از این قاعده commit شده است (کامیت `52c3aca`).
-+- `file dump.rdb` → «Redis RDB file, version 0010». `strings` نشان می‌دهد این **دادهٔ بک‌اند واقعی** است: کلیدهای `geekvpn:setting:pricing.*` و کلیدهای rate-limit با شناسهٔ دستگاه و هش IP. مقدارها را اینجا نقل نمی‌کنم.
-+- **پیشنهاد:** `git rm --cached dump.rdb` (فایل روی دیسک می‌ماند). اگر ریپو عمومی است یا بوده، باید پاک کردن از تاریخچه هم بررسی شود. **این کار تصمیم مالک است** و انجامش نداده‌ام.
-+
-+## ۶. نقشهٔ اولویت‌بندی فاز B (پیشنهادی، منتظر تأیید)
-+
-+| # | مفهوم NexusTun | محل در GeekVPN | وضعیت | ارزش | ریسک | تصمیم پیشنهادی |
-+|---|---|---|---|---|---|---|
-+| P0-1 | پشتیبان پروکسی قبل از تغییر، اتمیک، «اولین اسنپ‌شات برنده»، بازیابی خودکار بعد از خطای میانه | `geek-netplat/src/proxy.rs`، `tunnel.rs:705-747` | ناقص | بالا | کم | **انجام شود.** کد ویندوز با `cargo check --target x86_64-pc-windows-gnu` چک می‌شود. اجرای واقعی روی ویندوز ممکن نیست. |
-+| P0-2 | رد جواب DNS مسموم یا خصوصی برای دامنهٔ سرور، با دو ردهٔ resolver | `tunnel.rs:620` + منطق `cdn.rs:164` | ناقص | بالا (ایران) | کم تا متوسط | **انجام شود** با تست واحد (IDN، بدون نقطه، IP literal، جواب 10.10.34.x). |
-+| P0-3 | پیام «پورت موقت این نشست» | `tunnel.rs:1233` + `TunnelState::On.note` | ناقص در UX | متوسط | کم | **انجام شود.** فقط از فیلد `note` موجود استفاده می‌کند و UI تغییر نمی‌کند. |
-+| P0-4 | fallback به Proxy وقتی Kill Switch فعال است | — | دارد | — | — | فقط تست قاعده‌ای که این را قفل کند (اگر جای مناسبی باشد). |
-+| P1-1 | فیلتر لایهٔ بسته برای جریان‌های از قبل باز (WFP `OUTBOUND_IPPACKET`) | `firewall/windows.rs` | ناقص | متوسط | **بالا** (قفل شدن اینترنت، بدون امکان تست روی ویندوز در اینجا) | **پیشنهاد مستند، بدون پیاده‌سازی**، مگر مالک صریحاً بخواهد و روی ویندوز تست شود. |
-+| P1-2 | استثنای هسته فقط به مقصد سرور | `firewall/windows.rs:218` | تفاوت طراحی | متوسط | بالا (مسیر هوشمند و Split را می‌شکند) | **رد.** GeekVPN آگاهانه هسته را برای مسیر مستقیم آزاد گذاشته. در گزارش مستند می‌شود. |
-+| P1-3 | ریدایرکت امن اشتراک | `geek-api/src/client.rs` | ناقص | متوسط | کم | **انجام شود** با تست. |
-+| P1-4 | p95، spike و min/max در تست کیفیت | `tools.rs`، `Tools.tsx` | ناقص | متوسط | کم | انجام شود، فقط بک‌اند و عدد. هر تغییر نما با تأیید (قاعدهٔ «UI دست نخورد» از گفت‌وگوی قبلی). |
-+| P1-5 | چرخهٔ stack/MTU در TUN برای هر شبکه | `singbox.rs`، `geek-ipc` `TunSpec`، `networks.rs` | ندارد | متوسط | متوسط (تغییر IPC؛ helper قدیمی) | پیشنهاد. پیاده‌سازی فقط با `#[serde(default)]` و تست سازگاری IPC. |
-+| P1-6 | sha256 برای geo | `scripts/geo.lock.json` | ناقص | متوسط | کم | **انجام شود:** `scripts/fetch-geo.sh --update-lock` و commit هش‌ها. |
-+| P2-1 | نمودار زندهٔ سرعت | `Home.tsx` | ندارد | کم تا متوسط | تغییر UI | نیاز به تأیید، چون UI تغییر می‌کند. |
-+| P2-2 | مخفی‌کردن IP | `Home.tsx`، `LeakTest.tsx` | ندارد | کم | تغییر UI | نیاز به تأیید. |
-+| P2-3 | کشف برنامه‌های در حال اجرا برای Split | `Split.tsx`، `system.rs` | ناقص | کم تا متوسط | تغییر UI | فقط پیشنهاد. |
-+| — | DNS سیستمی کارت شبکه، BITS و Delivery Optimization، WPF/XAML، ServiceLib | — | — | — | — | **منتقل نمی‌شود** (مخصوص ویندوز، تهاجمی، یا GeekVPN بهتر دارد). |
-+
-+## ۷. مجوز و کپی‌نکردن
-+
-+- NexusTun و ServiceLib هر دو GPL-3.0 هستند و GeekVPN-Desktop GPL-3.0-only است. از نظر مجوز سازگارند.
-+- با این حال تصمیم این است که **هیچ کدی کپی نشود**. کد C# و XAML در Rust/TS/Go قابل استفادهٔ مستقیم نیست. فقط مفاهیم از صفر بازنویسی می‌شوند و در هر مورد ارجاع ایده («الهام از NexusTun، فایل X») ثبت می‌شود.
-+- فهرست resolverهای داخلی (`EndpointDns.cs:13`) یک «دادهٔ واقعی» است، نه کد خلاقانه. اگر استفاده شود، منبع ذکر می‌شود.
-+- هیچ asset (آیکون، فونت، متن README) منتقل نمی‌شود.
-+- LICENSE فعلی GeekVPN تغییر نمی‌کند.
-+
-+
-+## ۸. فاز B — نتیجهٔ P0 (کامیت‌های محلی روی شاخهٔ `review/nexustun`، push نشده)
-+
-+| مورد | وضعیت | کجا | تست |
-+|---|---|---|---|
-+| P0-1 ژورنال پروکسی سیستم | **انجام شد** | `crates/geek-netplat/src/proxy.rs:44` (`apply_system_proxy_journaled`)، `:74` (`apply_with`)، `:93` (`ProxyJournal`)؛ استفاده در `apps/desktop/src-tauri/src/tunnel.rs` (`recover`، `point_system_proxy`، `release_system_proxy`، `fn journal` در `:767`) | ۵ تست واحد با backend ساختگی: نوشتن روی دیسک قبل از تغییر (0600، بدون tmp باقی‌مانده)، برگرداندن تغییرِ نیمه‌کاره، نگه‌داشتن ژورنال وقتی برگرداندن خطا می‌دهد، «اولین اسنپ‌شات برنده»، رد ژورنال خراب. `cargo check` برای ویندوز و مک تمیز است. **اجرای واقعی روی ویندوز یا مک انجام نشد.** |
-+| P0-2 رد جواب DNS مسموم برای دامنهٔ سرور | **انجام شد** | منطق خالص: `crates/geek-config/src/endpoint.rs` (`lookup_name`، `usable`، `query`، `answers`)؛ UDP و کش: `apps/desktop/src-tauri/src/endpoint.rs`؛ اعمال در `tunnel.rs:581` (`pin`، در `connect` و `switch_best`) و `servers.rs:559` (تست سرورها). Host و authority وقتی آدرس IP جایگزین شود: `geek-config/src/link.rs:216` (`authority`) | IDN، بدون نقطه، `.local`، IP literal، 10.10.34.x و بقیهٔ بازه‌های خصوصی، تجزیهٔ پاسخ (CNAME، فشرده‌سازی، id دیگر، NXDOMAIN، بریده، حلقهٔ pointer). با resolver ساختگی روی localhost: جواب تزریقی 10.10.34.35 که قبل از جواب واقعی می‌رسد رد می‌شود؛ گروهی که فقط جواب مسموم دارد «بی‌جواب» حساب می‌شود؛ resolver سالمِ همان گروه برنده می‌شود. تست Host و authority در `geek-config/src/tests.rs`. **تست زندهٔ UDP 53 (`live_lookup`، ignored) اینجا رد شد چون این کانتینر خروجی UDP ندارد.** روی شبکهٔ واقعی اجرا شود. |
-+| P0-3 پیام پورت موقت | **انجام شد** | `tunnel.rs:1260` (`ports_note`)، که در `note` وضعیت «وصل» نشان داده می‌شود (Home.tsx:385 از قبل `state.note` را نشان می‌دهد، پس UI تغییری نکرد) | دو تست، یکی با گرفتن واقعی پورت 10808. |
-+| P0-4 بدون fallback به Proxy با Kill Switch | **از قبل دارد** | — | GeekVPN اصلاً fallback خودکار از TUN به Proxy ندارد. تست جدیدی اضافه نشد چون مسیری برای تست‌کردن وجود ندارد. |
-+
-+ریسک‌ها و چیزهایی که باز مانده:
-+- P0-2 در شبکه‌ای که UDP 53 به بیرون را کامل ببندد و پاسخ‌های داخلی را هم دستکاری کند، تا ۳ ثانیه (دو گروه × ۱.۵ ثانیه) به اولین اتصال **بدون کش** اضافه می‌کند و بعد به رفتار قبلی برمی‌گردد. بعد از یک جواب منفی، تا ۲ دقیقه دوباره پرسیده نمی‌شود.
-+- P0-2 فقط IPv4 (رکورد A) را می‌پرسد. سرور فقط-IPv6 مثل قبل به هسته سپرده می‌شود.
-+- مسیر fallback در `tun_bypass` (resolver سیستم، وقتی P0-2 جوابی نگیرد) هنوز جواب خصوصی را فیلتر نمی‌کند. اثرش یک مسیر /32 بی‌فایده است، نه نشت.
-+- ویندوز: `AutoDetect` و `DefaultConnectionSettings` هنوز در اسنپ‌شات نیستند (پیشنهاد، تأییدنشده).
-+- `cargo fmt --check` روی کل مخزن، حتی روی `origin/main`، تمیز نیست. فایل‌های جدید با rustfmt چک شده‌اند. تصمیم برای fmt کل مخزن با مالک است.
-+
-+خروجی دستورها: `reviews/nexustun/tests/validation.txt`.
-diff --git a/reviews/nexustun/tests/validation.txt b/reviews/nexustun/tests/validation.txt
-new file mode 100644
-index 0000000..1650a1a
---- /dev/null
-+++ b/reviews/nexustun/tests/validation.txt
-@@ -0,0 +1,80 @@
-+# Phase A — commands run (2026-12-27, Linux container)
-+
-+$ git -C nexustun log -1 --format="%H %cd"
-+4e7ffaa2ef32b725553316fe084c2c3b7ca5cee8 Sat Dec 26 21:34:51 2026 +0330
-+
-+$ git ls-files | wc -l
-+325
-+
-+$ per-folder .cs/.xaml line counts
-+src/NexusTun.Core.Tests/         files=6    lines=591
-+src/NexusTun.Core/               files=20   lines=4202
-+src/NexusTun.Desktop/            files=42   lines=9221
-+src/ServiceLib.UdpTest/          files=9    lines=863
-+src/ServiceLib/                  files=229  lines=42559
-+
-+$ test attributes per file (Test|Fact|Theory)
-+src/NexusTun.Core.Tests/NetworkTests.cs:17
-+src/NexusTun.Core.Tests/ServerRouteClassifierTests.cs:3
-+src/NexusTun.Core.Tests/GamingTests.cs:4
-+src/NexusTun.Core.Tests/TunKillSwitchTests.cs:3
-+src/NexusTun.Core.Tests/SplitTunnelTests.cs:3
-+
-+$ ls .github
-+ls: cannot access '.github': No such file or directory
-+
-+$ which dotnet
-+dotnet: not installed -> NexusTun tests NOT run (dotnet test src/NexusTun.Core.Tests)
-+
-+$ GeekVPN: git ls-files dump.rdb; file dump.rdb
-+dump.rdb
-+dump.rdb: Redis RDB file, version 0010
-+
-+$ GeekVPN: jq .sha256 scripts/geo.lock.json
-+{}
-+
-+# Phase B / P0 — commands run 2026-12-27 at 5fb8c2d (Linux container)
-+
-+$ cargo clippy --workspace --all-targets -- -D warnings
-+exit=0
-+
-+$ cargo check -p geek-netplat --target x86_64-pc-windows-gnu / x86_64-apple-darwin
-+x86_64-pc-windows-gnu exit=0
-+x86_64-apple-darwin exit=0
-+
-+$ cargo test --workspace
-+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
-+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
-+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
-+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-+a_vless_tunnel_carries_http_through_the_local_proxy --- FAILED
-+a_bad_config_is_refused_and_a_crash_is_reported --- FAILED
-+thread 'a_vless_tunnel_carries_http_through_the_local_proxy' (581) panicked at crates/geek-core/tests/tunnel.rs:88:51:
-+thread 'a_bad_config_is_refused_and_a_crash_is_reported' (580) panicked at crates/geek-core/tests/tunnel.rs:156:49:
-+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-+
-+$ cargo test -p geekvpn-desktop live_lookup -- --ignored   (real UDP 53)
-+thread 'endpoint::tests::live_lookup' (1204) panicked at apps/desktop/src-tauri/src/endpoint.rs:189:14:
-+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 3.00s
-+(fails here: this container has no UDP egress; rerun on a real network)
-+
-+$ pnpm -C apps/desktop check
-+exit=0
-+
-+$ pnpm -C apps/desktop test
-+ Test Files  4 passed (4)
-+      Tests  36 passed (36)
-+
-+$ cargo fmt --all --check
-+not clean, and not clean on origin/main either: 690 diff hunks now; CI does not run fmt. The two new files pass rustfmt --check:
-+rustfmt --check new files: ok
-+
-+go: core/geekcore not changed in P0 -> go vet/test not run
-+
-+Correction: the 2 geek-core failures above came from an empty stub file
-+standing in for the geekcore binary in this container (the test runs any
-+file it finds there). After building the real one:
-+$ bash scripts/build-geekcore.sh && cargo test -p geek-core
-+test result: ok. 2 passed; 0 failed   (geek-core tests/tunnel.rs)
++if [[ "${1:-}" == --update-lock ]]; then
++  jq -n --arg tag "$tag" --arg base "$base" --arg ptag "$private_tag" --arg purl "$private_url" --arg pname "$PRIVATE" \
++    --arg s1 "$(sha256_of "$DIR/geoip.dat")" --arg s2 "$(sha256_of "$DIR/geosite.dat")" --arg s3 "$(sha256_of "$DIR/$PRIVATE")" \
++    '{ v2ray_rules_dat: { tag: $tag, url: $base }, geoip_private: { tag: $ptag, url: $purl }, sha256: { "geoip.dat": $s1, "geosite.dat": $s2, ($pname): $s3 } }' \
++    > "$WORK/lock.json"
++  mv -f "$WORK/lock.json" "$LOCK"
++  echo "wrote $LOCK ($tag, $private_tag)"
++fi
+ echo "geo data in $DIR"
+diff --git a/scripts/fetch-hev.sh b/scripts/fetch-hev.sh
+index 97fe3fc..a633da5 100644
+--- a/scripts/fetch-hev.sh
++++ b/scripts/fetch-hev.sh
+@@ -54,7 +54,8 @@ sha256_of() {
+   elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+   else
+     # PowerShell fallback (Windows CI)
+-    powershell.exe -NoProfile -Command "(Get-FileHash -Algorithm SHA256 '$1').Hash.ToLower()" 2>/dev/null | tr -d '\r\n'
++    local p="$1"; command -v cygpath >/dev/null 2>&1 && p="$(cygpath -w "$1")"
++    powershell.exe -NoProfile -Command "(Get-FileHash -Algorithm SHA256 '$p').Hash.ToLower()" 2>/dev/null | tr -d '\r\n'
+   fi
+ }
+ 
+@@ -68,7 +69,9 @@ fi
+ if command -v unzip >/dev/null 2>&1; then
+   unzip -q "$ZIP" -d "$WORK/unzipped"
+ elif command -v powershell.exe >/dev/null 2>&1; then
+-  powershell.exe -NoProfile -Command "Expand-Archive -Path '$ZIP' -DestinationPath '$WORK/unzipped' -Force" >/dev/null
++  # PowerShell does not know Git Bash's /tmp; give it Windows paths.
++  winpath() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
++  powershell.exe -NoProfile -Command "Expand-Archive -Path '$(winpath "$ZIP")' -DestinationPath '$(winpath "$WORK/unzipped")' -Force" >/dev/null
+ elif command -v 7z >/dev/null 2>&1; then
+   7z x -y -o"$WORK/unzipped" "$ZIP" >/dev/null
+ else
+diff --git a/scripts/geo.lock.json b/scripts/geo.lock.json
+index 5d349fb..ba3256d 100644
+--- a/scripts/geo.lock.json
++++ b/scripts/geo.lock.json
+@@ -1,11 +1,15 @@
+-﻿{
++{
+   "v2ray_rules_dat": {
+     "tag": "202610032254",
+     "url": "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/202610032254"
+   },
+   "geoip_private": {
+-    "url": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat"
++    "tag": "202612240016",
++    "url": "https://github.com/Loyalsoldier/geoip/releases/download/202612240016/geoip-only-cn-private.dat"
+   },
+-  "sha256": {},
+-  "_note": "Run scripts/fetch-geo.sh --update-lock to fill sha256. CI verifies them when present; pinned tag still ensures reproducible url."
++  "sha256": {
++    "geoip.dat": "391b522361c52804e486a98b53d97f3d9c1d3e4e4217bb34954774a0b456b9fd",
++    "geosite.dat": "59b6ed33176b6f03debcfa3105d42de268475ffa8a1e010f481985256e375262",
++    "geoip-only-cn-private.dat": "c80012ba388298cf159ca01f288135140134bda769a28d0f847638d0f183434c"
++  }
+ }

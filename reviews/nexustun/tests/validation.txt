@@ -78,3 +78,17 @@ standing in for the geekcore binary in this container (the test runs any
 file it finds there). After building the real one:
 $ bash scripts/build-geekcore.sh && cargo test -p geek-core
 test result: ok. 2 passed; 0 failed   (geek-core tests/tunnel.rs)
+
+# Phase B / P1 (Linux container, 2026-12-27)
+$ cargo clippy --workspace --all-targets -- -D warnings            exit=0
+$ cargo test --workspace                                           exit=0
+    geek-api unit 14, api 10, miniapp 6 (e2e 3 ignored); geek-config 54; geekvpn-desktop 46 (1 ignored: live_lookup)
+$ pnpm -C apps/desktop check                                       exit=0
+$ pnpm -C apps/desktop test                                        36 passed
+$ cargo clippy --all-targets --target x86_64-apple-darwin / x86_64-pc-windows-gnu -- -D warnings
+    geek-netplat, geek-config, geek-ipc, geek-helper               exit=0 on both
+    (macOS CI had failed on 3 needless borrows from P0-1; reproduced here, then fixed)
+$ scripts/fetch-geo.sh                                             3x sha256 ok, exit=0
+    altered hash in the lock: refused, exit=1; no hash: refused, exit=1; no file installed
+    --update-lock into a scratch lock, then a fetch with it: exit=0
+Not run: the speed test against Cloudflare; anything on real Windows or macOS.
