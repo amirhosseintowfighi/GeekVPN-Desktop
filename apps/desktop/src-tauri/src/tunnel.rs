@@ -470,7 +470,9 @@ impl Tunnel {
             return Err(self.fail(app, core_message(&e), false).await);
         }
         let brought_up = match &helper {
-            None => self.point_system_proxy(&config).await.map(|note| (note, false)),
+            // An unsupported desktop says so; otherwise, ports other than the
+            // usual ones are worth a line (other apps may be set to 10808).
+            None => self.point_system_proxy(&config).await.map(|note| (note.or_else(|| ports_note(ports)), false)),
             Some(h) => self.tun_up(h, &upstream, opts, server, over).await.map(|()| (None, opts.kill_switch.is_some())),
         };
         let (note, kill_switch) = match brought_up {
@@ -1249,6 +1251,21 @@ fn token() -> String {
 
 /// 10808/10809 when free (people point other apps at them by hand, as with
 /// v2rayN), otherwise whatever the OS gives.
+const DEFAULT_SOCKS: u16 = 10808;
+const DEFAULT_HTTP: u16 = 10809;
+
+/// When another program holds the usual ports, this connection runs on
+/// others for now; the setting is unchanged and the next connect tries the
+/// usual ones again.
+fn ports_note(ports: LocalPorts) -> Option<String> {
+    (ports.socks != DEFAULT_SOCKS || ports.http != DEFAULT_HTTP).then(|| {
+        format!(
+            "برنامه‌ی دیگری پورت {DEFAULT_SOCKS} یا {DEFAULT_HTTP} را گرفته بود؛ این اتصال روی {} (SOCKS) و {} (HTTP) است. اتصال بعدی دوباره پورت‌های همیشگی را امتحان می‌کند.",
+            ports.socks, ports.http
+        )
+    })
+}
+
 fn local_ports() -> LocalPorts {
     let pick = |want: u16| {
         TcpListener::bind(("127.0.0.1", want))
@@ -1257,8 +1274,8 @@ fn local_ports() -> LocalPorts {
             .map(|a| a.port())
             .unwrap_or(want)
     };
-    let socks = pick(10808);
-    let mut http = pick(10809);
+    let socks = pick(DEFAULT_SOCKS);
+    let mut http = pick(DEFAULT_HTTP);
     if http == socks {
         http = pick(0);
     }
@@ -1274,5 +1291,28 @@ pub fn core_message(e: &CoreError) -> String {
         }
         CoreError::Timeout(_) => "هسته‌ی اتصال جواب نداد.".into(),
         CoreError::Refused(r) => format!("کانفیگ این سرور اجرا نشد: {r}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unusual_ports_get_a_note() {
+        assert_eq!(ports_note(LocalPorts { socks: DEFAULT_SOCKS, http: DEFAULT_HTTP }), None);
+        let note = ports_note(LocalPorts { socks: 40001, http: DEFAULT_HTTP }).unwrap();
+        assert!(note.contains("40001") && note.contains("10809"), "{note}");
+    }
+
+    #[test]
+    fn a_held_port_is_not_used_and_the_default_stays() {
+        // Another program on 10808 (if this machine had it free).
+        let Ok(held) = TcpListener::bind(("127.0.0.1", DEFAULT_SOCKS)) else { return };
+        let ports = local_ports();
+        assert_ne!(ports.socks, DEFAULT_SOCKS);
+        assert_ne!(ports.socks, ports.http);
+        assert!(ports_note(ports).is_some());
+        drop(held);
     }
 }
