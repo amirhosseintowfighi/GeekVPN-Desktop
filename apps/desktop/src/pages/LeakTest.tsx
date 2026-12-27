@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { Button } from "../design-system/controls";
+import { Button, IconButton } from "../design-system/controls";
 import { CardTitle } from "../design-system/layout";
 import { errorText } from "../lib/auth";
 import { countryFa, flagFor } from "../lib/format";
 import { leakTest, type LeakReport, type Verdict } from "../lib/leak";
+import { maskIp, useHideIp } from "../lib/privacy";
 import { useTunnel } from "../lib/TunnelContext";
 
 const TITLE = { ip: "IP", ipv6: "IPv6", dns: "DNS" } as const;
@@ -14,11 +15,12 @@ const MARK: Record<Verdict, { text: string; tone: string }> = {
 };
 
 function Place({ ip, country }: { ip: string; country: string }) {
+  const [hidden] = useHideIp();
   return (
     <span className="flex items-center gap-2">
       <span aria-hidden="true">{flagFor(country)}</span>
       <span dir="ltr" className="font-num text-sm font-bold select-text">
-        {ip}
+        {hidden ? maskIp(ip) : ip}
       </span>
       {country && <span className="text-[11px] text-ink-2">{countryFa(country)}</span>}
     </span>
@@ -31,6 +33,7 @@ export function LeakTest() {
   const [report, setReport] = useState<LeakReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [hidden, setHidden] = useHideIp();
   const on = state.status === "on";
 
   const run = async () => {
@@ -51,9 +54,12 @@ export function LeakTest() {
         title="تست نشت IP و DNS"
         subtitle="آیا همه‌چیز واقعاً از VPN می‌رود؟"
         actions={
-          <Button kind="white" icon="radar" height={40} disabled={!on || busy} onClick={() => void run()}>
-            {busy ? "در حال تست… (تا ۲۰ ثانیه)" : "شروع تست"}
-          </Button>
+          <span className="flex items-center gap-2">
+            <IconButton icon={hidden ? "eye" : "eyeOff"} label={hidden ? "نمایش IPها" : "مخفی کردن IPها"} size={40} onClick={() => setHidden(!hidden)} />
+            <Button kind="white" icon="radar" height={40} disabled={!on || busy} onClick={() => void run()}>
+              {busy ? "در حال تست… (تا ۲۰ ثانیه)" : "شروع تست"}
+            </Button>
+          </span>
         }
       />
       {!on && <span className="text-[13px] text-ink-2">اول وصل شو؛ تست روی اتصال روشن انجام می‌شود.</span>}
