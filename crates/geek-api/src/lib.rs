@@ -9,6 +9,7 @@ mod client;
 mod error;
 mod login;
 mod miniapp;
+mod redirect;
 mod session;
 mod submeta;
 mod types;
