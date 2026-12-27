@@ -644,18 +644,40 @@ index 6fa75e3..7383154 100644
 +    }
 +}
 diff --git a/apps/desktop/src/lib/servers.ts b/apps/desktop/src/lib/servers.ts
-index a42b239..e2da25c 100644
+index a42b239..05676f3 100644
 --- a/apps/desktop/src/lib/servers.ts
 +++ b/apps/desktop/src/lib/servers.ts
 @@ -295,6 +295,8 @@ export type ScanEvent =
  export interface SpeedResult {
    pingMs: number | null;
    jitterMs: number | null;
-+  /** The spread behind the median ping; not shown yet. */
++  /** The spread behind the median ping. */
 +  quality: { minMs: number; maxMs: number; p95Ms: number; spikes: number; lost: number; sent: number } | null;
    downloadMbps: number | null;
    uploadMbps: number | null;
    throughVpn: boolean;
+diff --git a/apps/desktop/src/pages/Tools.tsx b/apps/desktop/src/pages/Tools.tsx
+index 52400ad..50db942 100644
+--- a/apps/desktop/src/pages/Tools.tsx
++++ b/apps/desktop/src/pages/Tools.tsx
+@@ -340,7 +340,16 @@ function SpeedTest() {
+           {error}
+         </span>
+       )}
+-      <span className="text-[11px] leading-[1.8] text-ink-2">هر مرحله حداکثر ۱۰ ثانیه (دانلود تا ۵۰، آپلود تا ۲۰ مگابایت) از سرورهای Cloudflare.</span>
++      {/* The result takes the note's place: at the smallest window the card has no room to grow. */}
++      {result?.quality ? (
++        <span className="text-[11px] leading-[1.8] text-ink-2">
++          p95 پینگ: <b className="text-ink">{faDigits(result.quality.p95Ms)}</b> میلی‌ثانیه (۹۵٪ پینگ‌ها تا این حد)
++          <br />
++          جهش پینگ: <b className="text-ink">{faDigits(result.quality.spikes)}</b> بار از {faDigits(result.quality.sent - result.quality.lost)} پینگ
++        </span>
++      ) : (
++        <span className="text-[11px] leading-[1.8] text-ink-2">هر مرحله حداکثر ۱۰ ثانیه (دانلود تا ۵۰، آپلود تا ۲۰ مگابایت) از سرورهای Cloudflare.</span>
++      )}
+     </Card>
+   );
+ }
 diff --git a/crates/geek-api/src/client.rs b/crates/geek-api/src/client.rs
 index 1548f82..a24cbd2 100644
 --- a/crates/geek-api/src/client.rs
@@ -1747,7 +1769,7 @@ index 78e2853..0655316 100644
      fn snapshots_survive_the_disk() {
          let s = Snapshot::Windows { values: vec![("ProxyEnable".into(), Some(RegValue::Dword(0))), ("AutoConfigURL".into(), None)] };
 diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
-index 3e42d25..ee3df02 100644
+index 3e42d25..e1f6c7f 100644
 --- a/docs/ARCHITECTURE.md
 +++ b/docs/ARCHITECTURE.md
 @@ -118,6 +118,13 @@ trait NetworkMonitor { fn current(&self) -> NetworkId; fn subscribe(&self) -> Re
@@ -1764,7 +1786,17 @@ index 3e42d25..ee3df02 100644
  ---
  
  ## ۴. قرارداد با بک‌اند
-@@ -344,6 +351,12 @@ GeekVPN-Desktop/
+@@ -312,7 +319,8 @@ GeekVPN-Desktop/
+   - `test.delay`: تست تأخیر واقعی موازی، مثل v2rayNG
+   - `scan.*`: اسکنر
+ 
+-  ساخت با `scripts/build-geekcore.sh` انجام می‌شود و داده‌ی geo با `scripts/fetch-geo.sh`، از همان منبع اندروید.
++  ساخت با `scripts/build-geekcore.sh` انجام می‌شود و داده‌ی geo با `scripts/fetch-geo.sh`، از همان منبع اندروید. نسخه و sha256 هر سه فایل در `scripts/geo.lock.json` پین است و فایلی که نخواند (یا هش نداشته باشد) ساخت را متوقف می‌کند. `--update-lock` به تازه‌ترین نسخه می‌رود و آن را با checksum منتشرشده‌ی خود منبع می‌سنجد.
++- **ریدایرکت لینک اشتراک** (`crates/geek-api/src/redirect.rs`): حداکثر ۵ بار. از https به http و از اینترنت به آدرس محلی یا خصوصی دنبال نمی‌شود، و `Referer` (که توکن لینک را لو می‌دهد) فرستاده نمی‌شود. پنلی که خودش در شبکه‌ی محلی است می‌تواند داخل همان شبکه ریدایرکت کند. نامی که به IP خصوصی resolve شود اینجا گرفته نمی‌شود.
+ - **`crates/geek-config`**: لینک‌های vless، vmess، trojan و ss (با همان نام فیلدهای v2rayN و v2rayNG) و اشتراک base64 را به کانفیگ Xray تبدیل می‌کند. مسیر «هوشمند» قانون‌به‌قانون همان preset `WHITE_IRAN` در v2rayNG است. `domainStrategy: AsIs` است تا انتخاب مسیر هیچ درخواست DNS محلی نسازد.
+ - **`crates/geek-core`**: سوپروایزر geekcore. هر فراخوانی timeout دارد. اگر هسته کرش کند، درخواست‌های در جریان فوراً با آخرین خط‌های لاگ fail می‌شوند و رویداد `core.exited` فرستاده می‌شود.
+ - **`crates/geek-netplat`**: پروکسی سیستم.
+@@ -344,6 +352,12 @@ GeekVPN-Desktop/
    - sing-box تصمیم مسیر را می‌گیرد: ایران مستقیم، شبکه‌ی محلی مستقیم، و تونل برنامه‌ای.
    - اتصال‌های خود geekcore با قانون `process_path` مستقیم می‌روند تا تونل خودش را تغذیه نکند.
    - DNS از داخل تونل حل می‌شود (DoH روی 1.1.1.1). دامنه‌های ایران و DNS خود geekcore از resolver محلی می‌روند.
@@ -1777,6 +1809,15 @@ index 3e42d25..ee3df02 100644
  - **فهرست ایران یکی است**: sing-box 1.12+ فایل‌های geo ایکس‌ری را نمی‌خواند. اپ `geoip:ir` و `geosite:category-ir` را از همان `geoip.dat` و `geosite.dat` که همراه دارد بیرون می‌کشد (پارسر protobuf کوچک در `geek-config`) و inline به sing-box می‌دهد. پس «هوشمند» در هر دو حالت با یک داده مسیر می‌دهد.
    - تغییر نسبت به طرح فاز ۰: در حالت پروکسی سیستم هنوز Xray مسیر را تعیین می‌کند (فاز ۳a) و در حالت TUN، sing-box.
  - **Kill Switch** فقط در حالت TUN است، همان‌طور که در طراحی آمده. چیزی که بیرون می‌رود: loopback، کارت TUN، اتصال‌های خود sing-box، DHCP و در صورت اجازه شبکه‌ی محلی. بقیه بسته است. اتصال‌های sing-box در هر سیستم‌عامل این‌طور شناخته می‌شوند:
+@@ -425,7 +439,7 @@ GeekVPN-Desktop/
+   - آستانه قابل انتخاب است: هرگز، قطعی، ۱، ۲ یا ۳ ثانیه (پیش‌فرض ۲ ثانیه).
+   - جابه‌جایی در همان جا انجام می‌شود: geekcore با کانفیگ سرور جدید روی همان پورت‌ها (یا همان upstream حالت TUN) بالا می‌آید. پروکسی سیستم و sing-box چیزی نمی‌فهمند و زمان اتصال ادامه پیدا می‌کند. اگر سرور جدید ترافیک رد نکند، کانفیگ قبلی برمی‌گردد.
+   - با انتخاب دستی سرور، Failover خاموش است.
+-- **تست سرعت**: همان endpointهای Cloudflare و همان سقف‌های اندروید (پینگ میانه‌ی ۵ بار، دانلود ۵۰ و آپلود ۲۰ مگابایت، هر مرحله حداکثر ۱۰ ثانیه). در حالت پروکسی سیستم از پروکسی HTTP محلی رد می‌شود و در حالت TUN خودبه‌خود از تونل.
++- **تست سرعت**: همان endpointهای Cloudflare و همان سقف‌های اندروید (پینگ میانه‌ی حداکثر ۲۰ بار در ۴ ثانیه، بدون شمردن درخواست اول که اتصال را باز می‌کند؛ دانلود ۵۰ و آپلود ۲۰ مگابایت، هر مرحله حداکثر ۱۰ ثانیه). در حالت پروکسی سیستم از پروکسی HTTP محلی رد می‌شود و در حالت TUN خودبه‌خود از تونل. نتیجه کمترین، بیشترین، p95، جهش‌ها و پینگ‌های بی‌جواب را هم دارد (`quality`)؛ صفحه p95 و جهش را بعد از پایان تست نشان می‌دهد.
+ - **لاگ هسته**: خط‌های آخر Xray.
+ - **تست‌شده روی لینوکس**:
+   - Failover end-to-end: با دو سرور VLESS، سرور در حال استفاده کشته شد و اتصال بعد از ۴۰ ثانیه، بدون قطع و بدون تغییر پروکسی سیستم، به سرور دیگر رفت.
 diff --git a/scripts/fetch-geo.sh b/scripts/fetch-geo.sh
 index 8e05bf5..aa487f2 100755
 --- a/scripts/fetch-geo.sh
