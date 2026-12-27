@@ -438,9 +438,9 @@ mod imp {
             let s = &svc.name;
             let http = spec.http_port.to_string();
             let socks = spec.socks_port.to_string();
-            ns(&["-setwebproxy", &s, ProxySpec::HOST, &http])?;
-            ns(&["-setsecurewebproxy", &s, ProxySpec::HOST, &http])?;
-            ns(&["-setsocksfirewallproxy", &s, ProxySpec::HOST, &socks])?;
+            ns(&["-setwebproxy", s, ProxySpec::HOST, &http])?;
+            ns(&["-setsecurewebproxy", s, ProxySpec::HOST, &http])?;
+            ns(&["-setsocksfirewallproxy", s, ProxySpec::HOST, &socks])?;
             let mut args = vec!["-setproxybypassdomains", s.as_str()];
             args.extend(BYPASS.iter().copied());
             ns(&args)?;
